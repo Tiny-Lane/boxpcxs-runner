@@ -76,6 +76,9 @@ def validate_structured_result(
     expected_frames: int | None = None,
     require_present: bool = False,
     stage_dir: Path | None = None,
+    expected_scenario: str | None = None,
+    expected_dispatches: int | None = None,
+    expected_checks: dict[str, int] | None = None,
 ) -> tuple[bool, list[str]]:
     errors: list[str] = []
     if result_data.get("schema_version") != 1:
@@ -85,22 +88,27 @@ def validate_structured_result(
     frames = result_data.get("frames")
     if expected_frames is not None and frames != expected_frames:
         errors.append(f"Frame count mismatch: expected={expected_frames} actual={frames}")
+    if expected_scenario is not None and result_data.get("scenario") != expected_scenario:
+        errors.append(f"Scenario mismatch: expected={expected_scenario} actual={result_data.get('scenario')}")
+    if expected_dispatches is not None and result_data.get("dispatches") != expected_dispatches:
+        errors.append(f"Dispatch count mismatch: expected={expected_dispatches} actual={result_data.get('dispatches')}")
     checks = result_data.get("checks")
     if not isinstance(checks, dict):
         errors.append("Missing structured checks object")
     else:
-        for key in ("ray_errors", "reflection_errors", "dynamic_errors", "pattern_errors"):
+        required = expected_checks if expected_checks is not None else dict.fromkeys(("ray_errors", "reflection_errors", "dynamic_errors", "pattern_errors"), 0)
+        for key, expected in required.items():
             if key not in checks:
                 errors.append(f"Missing required check field: {key}")
-            elif checks[key] != 0:
-                errors.append(f"GPU validation failed: {key}={checks[key]}")
+            elif type(checks[key]) is not type(expected) or checks[key] != expected:
+                errors.append(f"GPU validation failed: {key}={checks[key]}, expected={expected}")
         non_sky = checks.get("non_sky_pixels")
         if non_sky is not None and non_sky < 1000:
             errors.append(f"Rendered image appears blank: non_sky_pixels={non_sky}")
     if require_present:
         presents = result_data.get("presents", 0)
-        if not result_data.get("present") or presents < 1:
-            errors.append(f"Foreground present was required but presents={presents}")
+        if result_data.get("present") is not True or type(presents) is not int or (presents != expected_frames if expected_frames is not None else presents < 1):
+            errors.append(f"Foreground present count mismatch: expected={expected_frames} actual={presents}")
     if stage_dir is not None:
         artifacts = result_data.get("artifacts") or {}
         final_frame = artifacts.get("final_frame", "frame.bmp")
@@ -122,6 +130,9 @@ def validate_stage_outputs(
     display_hook_pattern: str | None = None,
     streaming_hook: bool = False,
     streaming_hook_pattern: str | None = None,
+    expected_scenario: str | None = None,
+    expected_dispatches: int | None = None,
+    expected_checks: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     reasons: list[str] = []
     if process_exit_code != 0:
@@ -149,6 +160,9 @@ def validate_stage_outputs(
                 expected_frames=expected_frames,
                 require_present=require_present,
                 stage_dir=stage_dir if require_frame_bmp else None,
+                expected_scenario=expected_scenario,
+                expected_dispatches=expected_dispatches,
+                expected_checks=expected_checks,
             )
             if not ok:
                 reasons.extend(errs)
@@ -157,6 +171,8 @@ def validate_stage_outputs(
     else:
         # Legacy stdout fallback for older target binaries.
         stdout_text = "\n".join(read_text(p) for p in sorted(stage_dir.glob("*.stdout.txt")))
+        if expected_checks is not None:
+            reasons.append("Missing structured result required by manifest")
         if stdout_text:
             result_source = "stdout_legacy"
             if not re.search(r"(?m)^BVH_CHECK ray_errors=0 reflection_errors=0 dynamic_errors=0 total=1024\b", stdout_text):
@@ -165,7 +181,8 @@ def validate_stage_outputs(
                 reasons.append("Missing passing PATTERN_CHECK line in stdout")
             if expected_frames is not None and not re.search(rf"(?m)^RESULT frames={expected_frames}\b", stdout_text):
                 reasons.append(f"Missing RESULT frames={expected_frames} line in stdout")
-            if require_present and not re.search(r"(?m)^PRESENT_CHECK presents=[1-9]\d*\b", stdout_text):
+            present_pattern = rf"(?m)^PRESENT_CHECK presents={expected_frames}\b" if expected_frames is not None else r"(?m)^PRESENT_CHECK presents=[1-9]\d*\b"
+            if require_present and not re.search(present_pattern, stdout_text):
                 reasons.append("Missing passing PRESENT_CHECK line in stdout")
         else:
             reasons.append("Missing both result.json and stdout output")
@@ -259,6 +276,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--exit-code", type=int, required=True)
     parser.add_argument("--expected-frames", type=int, default=None)
     parser.add_argument("--require-present", action="store_true")
+    parser.add_argument("--expected-scenario")
+    parser.add_argument("--expected-dispatches", type=int)
+    parser.add_argument("--expected-checks-json")
     parser.add_argument("--no-require-frame-bmp", action="store_true")
     parser.add_argument("--hook-log", default=None)
     parser.add_argument("--hook-pattern", action="append", default=[])
@@ -282,6 +302,9 @@ def main(argv: list[str] | None = None) -> int:
         display_hook_pattern=args.display_hook_pattern,
         streaming_hook=args.streaming_hook,
         streaming_hook_pattern=args.streaming_hook_pattern,
+        expected_scenario=args.expected_scenario,
+        expected_dispatches=args.expected_dispatches,
+        expected_checks=json.loads(args.expected_checks_json) if args.expected_checks_json else None,
     )
     (stage_dir / "validation.json").write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
     (stage_dir / "verdict.txt").write_text(f"{res['verdict']}\n", encoding="ascii")

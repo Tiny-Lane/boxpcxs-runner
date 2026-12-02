@@ -30,8 +30,20 @@
         "reflection_errors": { "type": "integer", "minimum": 0 },
         "dynamic_errors": { "type": "integer", "minimum": 0 },
         "pattern_errors": { "type": "integer", "minimum": 0 },
+        "descriptor_errors": { "type": "integer", "minimum": 0 },
         "non_sky_pixels": { "type": "integer", "minimum": 0 },
         "total_checks": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "workload": {
+      "type": "object",
+      "properties": {
+        "descriptor_churn": { "type": "boolean" },
+        "descriptor_slots": { "type": "integer", "minimum": 0 },
+        "descriptor_copies": { "type": "integer", "minimum": 0 },
+        "draw_calls": { "type": "integer", "minimum": 0 },
+        "async_compute": { "type": "boolean" },
+        "queue_handoffs": { "type": "integer", "minimum": 0 }
       }
     },
     "timing": {
@@ -44,7 +56,8 @@
         "present_avg_ms": { "type": "number" },
         "update_avg_ms": { "type": "number" },
         "compute_avg_ms": { "type": "number" },
-        "graphics_avg_ms": { "type": "number" }
+        "graphics_avg_ms": { "type": "number" },
+        "queue_handoff_avg_ms": { "type": "number" }
       }
     },
     "artifacts": {

@@ -64,7 +64,7 @@ class BoxPcXsTestFrameworkTests(unittest.TestCase):
             self.assertEqual(ok["result_source"], "structured_json")
 
             # Zero exit code without required present count must fail.
-            result["presents"] = 0
+            result["presents"] = 1
             (stage / "result.json").write_text(json.dumps(result), encoding="utf-8")
             bad = validate_stage_outputs(stage, "xbox-warm", 0, expected_frames=60, require_present=True)
             self.assertFalse(bad["passed"])
@@ -76,6 +76,27 @@ class BoxPcXsTestFrameworkTests(unittest.TestCase):
             (stage / "result.json").write_text(json.dumps(result), encoding="utf-8")
             bad_gpu = validate_stage_outputs(stage, "xbox-warm", 0, expected_frames=60, require_present=True)
             self.assertFalse(bad_gpu["passed"])
+            result["checks"]["pattern_errors"] = 0
+            result["dispatches"] = 4
+            result["checks"]["descriptor_errors"] = 0
+            (stage / "result.json").write_text(json.dumps(result), encoding="utf-8")
+            options = dict(expected_frames=60, require_present=True, expected_scenario="uma-tex-tiled",
+                           expected_dispatches=4, expected_checks={"descriptor_errors": 0})
+            self.assertTrue(validate_stage_outputs(stage, "xbox-warm", 0, **options)["passed"])
+            for key, wrong in (("scenario", "standard"), ("dispatches", 8)):
+                original = result[key]
+                result[key] = wrong
+                (stage / "result.json").write_text(json.dumps(result), encoding="utf-8")
+                self.assertFalse(validate_stage_outputs(stage, "xbox-warm", 0, **options)["passed"])
+                result[key] = original
+            result["checks"]["descriptor_errors"] = 1
+            (stage / "result.json").write_text(json.dumps(result), encoding="utf-8")
+            self.assertFalse(validate_stage_outputs(stage, "xbox-warm", 0, **options)["passed"])
+            del result["checks"]["descriptor_errors"]
+            (stage / "result.json").write_text(json.dumps(result), encoding="utf-8")
+            self.assertFalse(validate_stage_outputs(stage, "xbox-warm", 0, **options)["passed"])
+            (stage / "result.json").unlink()
+            self.assertFalse(validate_stage_outputs(stage, "xbox-warm", 0, **options)["passed"])
 
     def test_missing_validation_and_nonzero_exit_report(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

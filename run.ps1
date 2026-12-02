@@ -278,6 +278,9 @@ function Invoke-SingleRun([int]$IterIndex) {
             '--exit-code', [string]$procRec.exit_code,
             '--expected-frames', [string]$effFrames
         )
+        if ($cfg.validation.expected_checks) {
+            $valArgs += @('--expected-scenario', [string]$effMode, '--expected-dispatches', [string]$effDispatches, '--expected-checks-json', ($cfg.validation.expected_checks | ConvertTo-Json -Compress))
+        }
         if ($Present) { $valArgs += '--require-present' }
         if ($cfg.validation -and $cfg.validation.require_frame_bmp -eq $false) { $valArgs += '--no-require-frame-bmp' }
         if ($ArchiveFromHost) {
