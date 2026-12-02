@@ -63,18 +63,7 @@ def collect_stage_report(root: Path, name: str) -> dict[str, Any]:
                 frames.append({"frame": int(line.split()[1]), **parse_kv_fields(line)})
             except (ValueError, IndexError):
                 continue
-        elif line.startswith((
-            "READY ",
-            "RESULT frames=",
-            "PHASE ",
-            "BVH_CHECK ",
-            "PATTERN_CHECK ",
-            "PRESENT_CHECK ",
-            "MEM_ALIAS ",
-            "RESOURCE_MODE ",
-            "DISPLAY_PROBE ",
-            "UMA_TEXTURE_OK ",
-        )):
+        elif line.split(maxsplit=1) and line.split(maxsplit=1)[0].rstrip(":").isupper() and parse_kv_fields(line):
             out["checks"][line.split()[0]] = parse_kv_fields(line)
         elif line.startswith("BCPACK "):
             out["bcpack"].append(parse_kv_fields(line))
@@ -141,6 +130,12 @@ def generate_report(run_dir: Path, baseline_dir: Path | None = None) -> dict[str
     binary_hashes = read_json(run_dir / "binary-hashes.json")
     runs = {name: collect_stage_report(run_dir, name) for name in RUN_STAGES}
     image = read_json(run_dir / "image-comparison.json")
+    for stage_report in runs.values():
+        structured = stage_report.get("structured_result") or {}
+        workload = structured.get("workload")
+        if isinstance(workload, dict):
+            scenario["workload"] = workload
+            break
 
     baseline_cmp = None
     if baseline_dir is not None:
@@ -194,13 +189,16 @@ def generate_report(run_dir: Path, baseline_dir: Path | None = None) -> dict[str
         phase = r["checks"].get("PHASE", {})
         pres = r["checks"].get("PRESENT_CHECK", {})
         sr = r.get("structured_result") or {}
+        timing = sr.get("timing") or {}
         presents = sr.get("presents", pres.get("presents", 0))
         peak = r["memory"].get("peak_private_bytes")
         mem = f"{peak / 1048576:.1f}" if peak is not None else "—"
         lines.append(
             f"| {name} | {r['verdict']} | {r['recorded_frames']} | {presents} | "
-            f"{res.get('median_ms', '—')} | {res.get('record_avg_ms', '—')} | "
-            f"{phase.get('compute_avg_ms', '—')} | {res.get('submit_avg_ms', '—')} | "
+            f"{timing.get('median_ms', res.get('median_ms', '—'))} | "
+            f"{timing.get('record_avg_ms', res.get('record_avg_ms', '—'))} | "
+            f"{timing.get('compute_avg_ms', phase.get('compute_avg_ms', '—'))} | "
+            f"{timing.get('submit_avg_ms', res.get('submit_avg_ms', '—'))} | "
             f"{mem} | {r['telemetry_snapshots']} |"
         )
 
@@ -212,9 +210,17 @@ def generate_report(run_dir: Path, baseline_dir: Path | None = None) -> dict[str
         if r.get("validation"):
             v = r["validation"]
             lines.append(f"- Validation: passed={v.get('passed')} source={v.get('result_source')}")
-        for k in ("RESOURCE_MODE", "BVH_CHECK", "PATTERN_CHECK", "PRESENT_CHECK", "DISPLAY_PROBE", "UMA_TEXTURE_OK"):
-            if k in r["checks"]:
-                lines.append(f"- {k}: {r['checks'][k]}")
+        structured = r.get("structured_result") or {}
+        for group_name in ("checks", "workload", "timing"):
+            values = structured.get(group_name)
+            if not isinstance(values, dict) or not values:
+                continue
+            lines += ["", f"**{group_name.title()}**", "", "| Field | Value |", "|---|---|"]
+            for key, value in values.items():
+                rendered_value = json.dumps(value, ensure_ascii=True, sort_keys=True) if isinstance(value, (dict, list)) else str(value)
+                lines.append(f"| {key} | {rendered_value} |")
+        for key, value in r["checks"].items():
+            lines.append(f"- {key}: {value}")
         for h in r["hooks"]:
             lines.append(f"- Hook: {h['event']} { {k: v for k, v in h.items() if k not in ('event', 'qpc', 'freq')} }")
         for e in r["errors"]:

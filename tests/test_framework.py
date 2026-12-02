@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -54,34 +56,58 @@ class BoxPcXsTestFrameworkTests(unittest.TestCase):
                     "reflection_errors": 0,
                     "dynamic_errors": 0,
                     "pattern_errors": 0,
+                    "alias_errors": 0,
+                    "indirect_errors": 0,
                     "non_sky_pixels": 12000,
                 },
                 "artifacts": {"final_frame": "frame.bmp"},
             }
             (stage / "result.json").write_text(json.dumps(result), encoding="utf-8")
-            ok = validate_stage_outputs(stage, "xbox-warm", 0, expected_frames=60, require_present=True)
+            expected_checks = {"pattern_errors": 0}
+            ok = validate_stage_outputs(stage, "xbox-warm", 0, expected_frames=60,
+                                        require_present=True, expected_checks=expected_checks)
             self.assertTrue(ok["passed"])
             self.assertEqual(ok["result_source"], "structured_json")
 
             # Zero exit code without required present count must fail.
             result["presents"] = 1
             (stage / "result.json").write_text(json.dumps(result), encoding="utf-8")
-            bad = validate_stage_outputs(stage, "xbox-warm", 0, expected_frames=60, require_present=True)
+            bad = validate_stage_outputs(stage, "xbox-warm", 0, expected_frames=60,
+                                         require_present=True, expected_checks=expected_checks)
             self.assertFalse(bad["passed"])
             self.assertNotEqual(bad["verdict"], 0)
+
+            result["presents"] = 10
+            (stage / "result.json").write_text(json.dumps(result), encoding="utf-8")
+            self.assertTrue(validate_stage_outputs(
+                stage, "xbox-warm", 0, expected_frames=60, require_present=True, min_presents=10
+            )["passed"])
+            result["presents"] = 9
+            (stage / "result.json").write_text(json.dumps(result), encoding="utf-8")
+            self.assertFalse(validate_stage_outputs(
+                stage, "xbox-warm", 0, expected_frames=60, require_present=True, min_presents=10
+            )["passed"])
 
             # GPU validation error must fail even when process exited 0.
             result["presents"] = 60
             result["checks"]["pattern_errors"] = 12
             (stage / "result.json").write_text(json.dumps(result), encoding="utf-8")
-            bad_gpu = validate_stage_outputs(stage, "xbox-warm", 0, expected_frames=60, require_present=True)
+            bad_gpu = validate_stage_outputs(stage, "xbox-warm", 0, expected_frames=60,
+                                             require_present=True, expected_checks=expected_checks)
             self.assertFalse(bad_gpu["passed"])
             result["checks"]["pattern_errors"] = 0
             result["dispatches"] = 4
             result["checks"]["descriptor_errors"] = 0
+            result["checks"]["alias_errors"] = 0
+            result["checks"]["indirect_errors"] = 0
             (stage / "result.json").write_text(json.dumps(result), encoding="utf-8")
             options = dict(expected_frames=60, require_present=True, expected_scenario="uma-tex-tiled",
-                           expected_dispatches=4, expected_checks={"descriptor_errors": 0})
+                           expected_dispatches=4, expected_checks={
+                               "pattern_errors": 0,
+                               "descriptor_errors": 0,
+                               "alias_errors": 0,
+                               "indirect_errors": 0,
+                           })
             self.assertTrue(validate_stage_outputs(stage, "xbox-warm", 0, **options)["passed"])
             for key, wrong in (("scenario", "standard"), ("dispatches", 8)):
                 original = result[key]
@@ -89,10 +115,12 @@ class BoxPcXsTestFrameworkTests(unittest.TestCase):
                 (stage / "result.json").write_text(json.dumps(result), encoding="utf-8")
                 self.assertFalse(validate_stage_outputs(stage, "xbox-warm", 0, **options)["passed"])
                 result[key] = original
-            result["checks"]["descriptor_errors"] = 1
-            (stage / "result.json").write_text(json.dumps(result), encoding="utf-8")
-            self.assertFalse(validate_stage_outputs(stage, "xbox-warm", 0, **options)["passed"])
-            del result["checks"]["descriptor_errors"]
+            for key in ("descriptor_errors", "alias_errors", "indirect_errors"):
+                result["checks"][key] = 1
+                (stage / "result.json").write_text(json.dumps(result), encoding="utf-8")
+                self.assertFalse(validate_stage_outputs(stage, "xbox-warm", 0, **options)["passed"])
+                result["checks"][key] = 0
+            del result["checks"]["alias_errors"]
             (stage / "result.json").write_text(json.dumps(result), encoding="utf-8")
             self.assertFalse(validate_stage_outputs(stage, "xbox-warm", 0, **options)["passed"])
             (stage / "result.json").unlink()
@@ -122,6 +150,35 @@ class BoxPcXsTestFrameworkTests(unittest.TestCase):
             self.assertEqual(rep["runs"]["xbox-cold"]["verdict"], 124)
             self.assertTrue((run_dir / "report.md").is_file())
 
+    def test_report_renders_arbitrary_structured_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "run"
+            stage = run_dir / "xbox-warm"
+            stage.mkdir(parents=True)
+            (stage / "process-result.json").write_text(
+                json.dumps({"exit_code": 0, "target_pid": 42}), encoding="utf-8"
+            )
+            (stage / "result.json").write_text(
+                json.dumps({
+                    "schema_version": 1,
+                    "status": "completed",
+                    "scenario": "generic",
+                    "frames": 30,
+                    "checks": {"alias_errors": 0, "indirect_errors": 0},
+                    "workload": {"dispatches": 12, "queue_handoffs": 3},
+                    "timing": {"median_ms": 4.5, "queue_handoff_avg_ms": 0.2},
+                }),
+                encoding="utf-8",
+            )
+
+            report = generate_report(run_dir)
+
+            self.assertEqual(report["scenario"]["workload"]["queue_handoffs"], 3)
+            markdown = (run_dir / "report.md").read_text(encoding="utf-8")
+            self.assertIn("| alias_errors | 0 |", markdown)
+            self.assertIn("| queue_handoffs | 3 |", markdown)
+            self.assertIn("| queue_handoff_avg_ms | 0.2 |", markdown)
+
     def test_bmp_comparison_exact_and_diff(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -149,12 +206,30 @@ class BoxPcXsTestFrameworkTests(unittest.TestCase):
         self.assertEqual(parsed["uma_buffer_refresh"]["bindless.scans"], 0)
         self.assertEqual(parsed["uma_buffer_refresh"]["tableOpt.memo"], 67550)
 
+        effective_config = {
+            "profile": "Performance",
+            "mode": "standard",
+            "api_probe": "none",
+            "frames": 2200,
+            "dispatches": 32,
+            "present": "False",
+            "console": "XSS",
+            "uma_initial_common": "False",
+            "reflection_disabled": "False",
+            "streaming": "False",
+            "display_probe": "False",
+            "trace": "False",
+            "debug": "False",
+            "memory_audit_disabled": "False",
+            "capture_every": 0,
+            "workload": {"draw_calls": 120, "queue_handoffs": 2},
+        }
         base = {
-            "scenario": {"profile": "Performance", "mode": "standard", "frames": 2200, "dispatches": 32, "present": "False", "console": "XSS"},
+            "scenario": dict(effective_config),
             "runs": {"xbox-warm": {"checks": {"RESULT": {"median_ms": 2.2, "record_avg_ms": 0.25}, "PHASE": {"compute_avg_ms": 0.16}}, "telemetry": parsed}},
         }
         cur_same = {
-            "scenario": {"profile": "Performance", "mode": "standard", "frames": 2200, "dispatches": 32, "present": "False", "console": "XSS"},
+            "scenario": dict(effective_config),
             "runs": {"xbox-warm": {"checks": {"RESULT": {"median_ms": 1.65, "record_avg_ms": 0.12}, "PHASE": {"compute_avg_ms": 0.08}}, "telemetry": parsed}},
         }
         cmp_ok = compare_with_baseline(cur_same, base)
@@ -162,12 +237,81 @@ class BoxPcXsTestFrameworkTests(unittest.TestCase):
         self.assertAlmostEqual(cmp_ok["metrics"]["median_ms"]["pct"], -25.0, places=2)
 
         cur_mismatch = {
-            "scenario": {"profile": "Diagnostic", "mode": "standard", "frames": 2200, "dispatches": 32, "present": "False", "console": "XSS"},
+            "scenario": {**effective_config, "profile": "Diagnostic"},
             "runs": cur_same["runs"],
         }
         cmp_bad = compare_with_baseline(cur_mismatch, base)
         self.assertFalse(cmp_bad["comparable"])
         self.assertTrue(any("profile" in m for m in cmp_bad["mismatches"]))
+
+        cur_unknown = {"scenario": dict(effective_config), "runs": cur_same["runs"]}
+        del cur_unknown["scenario"]["api_probe"]
+        cmp_unknown = compare_with_baseline(cur_unknown, base)
+        self.assertFalse(cmp_unknown["comparable"])
+        self.assertIn("api_probe", cmp_unknown["unknown"])
+
+        for key in effective_config:
+            changed = dict(effective_config)
+            if key == "workload":
+                changed[key] = {**effective_config[key], "queue_handoffs": 99}
+            else:
+                changed[key] = f"changed-{key}"
+            result = compare_with_baseline(
+                {"scenario": changed, "runs": cur_same["runs"]}, base
+            )
+            self.assertFalse(result["comparable"], key)
+            self.assertTrue(any(key in mismatch for mismatch in result["mismatches"]), key)
+
+    def test_manifest_environment_mapping(self) -> None:
+        powershell = shutil.which("pwsh")
+        if powershell is None:
+            self.skipTest("PowerShell 7 is unavailable")
+        script = FW_ROOT / "tests" / "test_manifest_env.ps1"
+        subprocess.run(
+            [powershell, "-NoProfile", "-File", str(script)],
+            cwd=FW_ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    def test_run_script_dispatches_passive_title_with_env_mapping(self) -> None:
+        powershell = shutil.which("pwsh")
+        if powershell is None:
+            self.skipTest("PowerShell 7 is unavailable")
+        with tempfile.TemporaryDirectory(dir=FW_ROOT) as tmp:
+            root = Path(tmp)
+            output_dir = root / "results"
+            manifest = {
+                "schema_version": 1,
+                "name": "passive dispatch test",
+                "kind": "passive_title",
+                "env_map": {"mode": "BOXPCXS_TEST_MODE"},
+                "passive": {
+                    "launch_command": [
+                        sys.executable,
+                        "-c",
+                        "import os; raise SystemExit(os.environ.get('BOXPCXS_TEST_MODE') != 'probe')",
+                    ],
+                    "duration_seconds": 1,
+                },
+                "defaults": {"mode": "probe", "out_root": str(output_dir)},
+                "validation": {},
+            }
+            manifest_path = root / "manifest.json"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            completed = subprocess.run(
+                [powershell, "-NoProfile", "-File", str(FW_ROOT / "run.ps1"),
+                 "-Manifest", str(manifest_path)],
+                cwd=FW_ROOT,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+            reports = list(output_dir.rglob("playtest_report.json"))
+            self.assertEqual(len(reports), 1)
 
     def test_repeat_summary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

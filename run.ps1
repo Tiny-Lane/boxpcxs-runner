@@ -1,8 +1,8 @@
 #Requires -Version 7.0
-# Unified BoxPCXS test runner: reads a versioned manifest, isolates runtime artifacts,
-# runs PC/Xbox/prewarm stages, validates structured GPU checks and BMPs, and writes reports.
+# Unified BoxPCXS runner for active targets, mapped GDKX titles, and passive playtests.
 param(
     [Parameter(Mandatory)][string]$Manifest,
+    [ValidateSet('test', 'launch', 'play', 'precompile', 'analyze')][string]$Action = 'test',
     [ValidateSet('Performance', 'Release', 'Diagnostic', 'Debug')][string]$Profile = 'Diagnostic',
     [switch]$Build,
     [switch]$Translate,
@@ -19,17 +19,40 @@ param(
     [switch]$DebugLayer,
     [switch]$NoMemoryAudit,
     [ValidateSet('XSS', 'XSX', 'Auto')][string]$ConsoleProfile,
+    [ValidateSet('Auto', 'Off', 'FSR')][string]$UpscalerMode,
+    [ValidateSet('Native', 'Quality', 'Balanced', 'Performance', 'UltraPerformance')][string]$UpscalerQuality,
+    [string]$FsrSharpness,
+    [switch]$LockUpscalerOff,
+    [string]$Preset,
+    [switch]$NativeHost,
+    [switch]$DisableVSync,
+    [switch]$DisableXgrShim,
+    [switch]$DisableFsrXboxShim,
+    [switch]$NoDebugger,
+    [switch]$NoDebugLayer,
+    [switch]$NoTrace,
+    [switch]$EnableMouseLook,
+    [switch]$EnableDebug,
+    [switch]$WaitComputePrewarm,
+    [switch]$DryRun,
     [ValidateRange(50, 5000)][int]$SampleMs = 0,
     [ValidateRange(0, 4096)][int]$CaptureEvery = 0,
-    [ValidateRange(1, 600)][int]$TimeoutSeconds = 0,
+    [ValidateRange(0, 600)][int]$TimeoutSeconds = 0,
+    [ValidateRange(0, 3600)][double]$Duration = 0,
     [ValidateRange(0, 4096)][int]$Frames = 0,
     [ValidateRange(0, 1000)][int]$Dispatches = 0,
+    [ValidateRange(-1, 4096)][int]$MinPresents = -1,
     [ValidateRange(1, 20)][int]$Repeat = 1,
+    [string]$Tag,
     [string]$Baseline,
     [string]$RuntimeBin,
     [string]$D3D12Dll,
     [string]$Transcoder,
-    [string]$OutRoot
+    [string]$OutRoot,
+    [string]$ReportPath,
+    [string]$TelemetryPath,
+    [string]$AnalyzeDir,
+    [string[]]$PrecompileArgs
 )
 $ErrorActionPreference = 'Stop'
 
@@ -37,42 +60,189 @@ $fwRoot = $PSScriptRoot
 . (Join-Path $fwRoot 'runner/process.ps1')
 . (Join-Path $fwRoot 'collectors/telemetry.ps1')
 . (Join-Path $fwRoot 'pipeline/prewarm.ps1')
+. (Join-Path $fwRoot 'runner/manifest_env.ps1')
 
 $manifestPath = (Resolve-Path -LiteralPath $Manifest).Path
 $manifestDir = Split-Path -Parent $manifestPath
-$cfg = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json -Depth 12
+$cfg = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json -Depth 16
 if ($cfg.schema_version -ne 1) {
     throw "Unsupported manifest schema_version: $($cfg.schema_version)"
 }
 
+function Get-OptionalProp([object]$Obj, [string]$Name, $Default = $null) {
+    if ($null -eq $Obj) { return $Default }
+    $prop = $Obj.PSObject.Properties[$Name]
+    if ($null -eq $prop -or $null -eq $prop.Value) { return $Default }
+    return $prop.Value
+}
+
 function Resolve-ManifestPath([string]$RelOrAbs) {
-    if (!$RelOrAbs) { return $null }
-    if ([System.IO.Path]::IsPathRooted($RelOrAbs)) { return $RelOrAbs }
+    if ([string]::IsNullOrWhiteSpace($RelOrAbs)) { return $null }
+    if ([System.IO.Path]::IsPathRooted($RelOrAbs)) { return [System.IO.Path]::GetFullPath($RelOrAbs) }
     return [System.IO.Path]::GetFullPath((Join-Path $manifestDir $RelOrAbs))
 }
 
-# Resolve effective parameters from CLI overrides or manifest defaults.
-$effMode = if ($Mode) { $Mode } elseif ($cfg.defaults.mode) { [string]$cfg.defaults.mode } else { 'uma-tiled' }
-$effApiProbe = if ($ApiProbe) { $ApiProbe } elseif ($cfg.defaults.api_probe) { [string]$cfg.defaults.api_probe } else { 'none' }
-$effConsole = if ($ConsoleProfile) { $ConsoleProfile } elseif ($cfg.defaults.console_profile) { [string]$cfg.defaults.console_profile } else { 'XSS' }
-$effFrames = if ($Frames -gt 0) { $Frames } elseif ($cfg.defaults.frames) { [int]$cfg.defaults.frames } else { 60 }
-$effDispatches = if ($Dispatches -gt 0) { $Dispatches } elseif ($cfg.defaults.dispatches) { [int]$cfg.defaults.dispatches } else { 4 }
-$effSampleMs = if ($SampleMs -gt 0) { $SampleMs } elseif ($cfg.defaults.sample_ms) { [int]$cfg.defaults.sample_ms } else { 250 }
-$effTimeout = if ($TimeoutSeconds -gt 0) { $TimeoutSeconds } elseif ($cfg.defaults.timeout_seconds) { [int]$cfg.defaults.timeout_seconds } else { 90 }
+$defaultsCfg = Get-OptionalProp $cfg 'defaults' ([pscustomobject]@{})
+$runtimeCfg = Get-OptionalProp $cfg 'runtime' ([pscustomobject]@{})
+$validation = Get-OptionalProp $cfg 'validation' ([pscustomobject]@{})
+$mappedCfg = Get-OptionalProp $cfg 'mapped' $null
+$passiveCfg = Get-OptionalProp $cfg 'passive' $null
+$manifestKind = [string](Get-OptionalProp $cfg 'kind' 'active_demo')
 
-if ($cfg.modes -and @($cfg.modes).Count -gt 0 -and $effMode -notin @($cfg.modes)) {
-    throw "Unsupported mode '$effMode'. Allowed: $(@($cfg.modes) -join ', ')"
+# Action: analyze existing passive/mapped output directory read-only.
+if ($Action -eq 'analyze') {
+    if (-not $AnalyzeDir) {
+        throw '-Action analyze requires -AnalyzeDir <path>.'
+    }
+    $playtestScript = Join-Path $fwRoot 'passive/playtest.py'
+    $analyzeArgs = @($playtestScript, '--manifest', $manifestPath, '--analyze-only', (Resolve-Path -LiteralPath $AnalyzeDir).Path)
+    & python @analyzeArgs
+    exit $LASTEXITCODE
 }
-if ($cfg.api_probes -and @($cfg.api_probes).Count -gt 0 -and $effApiProbe -notin @($cfg.api_probes)) {
-    throw "Unsupported api_probe '$effApiProbe'. Allowed: $(@($cfg.api_probes) -join ', ')"
+
+# Action: offline PSO precompilation using manifest shader pack & PSO cache defaults.
+if ($Action -eq 'precompile') {
+    $precompileScript = Join-Path $fwRoot 'pipeline/precompile_shaders/Precompile-Shaders.ps1'
+    $argsList = @()
+    $packPath = $null
+    $outDir = $null
+    if ($mappedCfg) {
+        $packPath = Resolve-ManifestPath (Get-OptionalProp $mappedCfg 'default_shader_pack' $null)
+        $outDir = Resolve-ManifestPath (Get-OptionalProp $mappedCfg 'default_pso_cache_dir' $null)
+    } elseif ($cfg.PSObject.Properties['shaders'] -and $cfg.shaders) {
+        $pDir = Resolve-ManifestPath (Get-OptionalProp $cfg.shaders 'pack_dir' $null)
+        $pName = Get-OptionalProp $cfg.shaders 'pack_name' $null
+        if ($pDir -and $pName) { $packPath = Join-Path $pDir $pName }
+        $outDir = $pDir
+    }
+    $hasExplicitPack = $PrecompileArgs -and ($PrecompileArgs -contains '-PackPath')
+    $hasExplicitOut = $PrecompileArgs -and ($PrecompileArgs -contains '-OutDir')
+    if ($packPath -and -not $hasExplicitPack) { $argsList += @('-PackPath', $packPath) }
+    if ($outDir -and -not $hasExplicitOut) { $argsList += @('-OutDir', $outDir) }
+    if ($NativeHost -and (-not $PrecompileArgs -or ($PrecompileArgs -notcontains '-NativeHost'))) {
+        $argsList += '-NativeHost'
+    }
+    if ($PrecompileArgs) { $argsList += $PrecompileArgs }
+    & $precompileScript @argsList
+    exit $LASTEXITCODE
 }
-if ($StreamingHook -and $effMode -in @('standard', 'uma-tex-linear', 'uma-tex-tiled')) {
+
+# Action: direct launch / play for mapped GDKX titles.
+if (($Action -eq 'launch' -or $Action -eq 'play') -and $mappedCfg) {
+    $mappedScript = Join-Path $fwRoot 'mapped/launch_mapped.ps1'
+    $mappedParams = @{ Manifest = $manifestPath }
+    if ($Action -eq 'play') { $mappedParams.Playable = $true }
+    if ($TimeoutSeconds -gt 0) { $mappedParams.TimeoutMs = $TimeoutSeconds * 1000 }
+    if ($RuntimeBin) { $mappedParams.DllDirectory = [System.IO.Path]::GetFullPath($RuntimeBin) }
+    if ($ConsoleProfile) { $mappedParams.ConsoleProfile = $ConsoleProfile }
+    if ($UpscalerMode) { $mappedParams.UpscalerMode = $UpscalerMode }
+    if ($UpscalerQuality) { $mappedParams.UpscalerQuality = $UpscalerQuality }
+    if ($FsrSharpness) { $mappedParams.FsrSharpness = $FsrSharpness }
+    if ($LockUpscalerOff) { $mappedParams.LockUpscalerOff = $true }
+    if ($Preset) { $mappedParams.Preset = $Preset }
+    if ($NativeHost) { $mappedParams.NativeHost = $true }
+    if ($DisableVSync) { $mappedParams.DisableVSync = $true }
+    if ($DisableXgrShim) { $mappedParams.DisableXgrShim = $true }
+    if ($DisableFsrXboxShim) { $mappedParams.DisableFsrXboxShim = $true }
+    if ($NoDebugger) { $mappedParams.NoDebugger = $true }
+    if ($NoDebugLayer) { $mappedParams.NoDebugLayer = $true }
+    if ($NoTrace) { $mappedParams.NoTrace = $true }
+    if ($EnableMouseLook) { $mappedParams.EnableMouseLook = $true }
+    if ($EnableDebug) { $mappedParams.EnableDebug = $true }
+    if ($ReportPath) { $mappedParams.ReportPath = $ReportPath }
+    if ($TelemetryPath) { $mappedParams.TelemetryPath = $TelemetryPath }
+    if ($DryRun) { $mappedParams.DryRun = $true }
+    & $mappedScript @mappedParams
+    exit $LASTEXITCODE
+}
+
+# Resolve effective parameters from CLI overrides or manifest defaults.
+$effMode = if ($Mode) { $Mode } elseif (Get-OptionalProp $defaultsCfg 'mode' $null) { [string]$defaultsCfg.mode } else { 'uma-tiled' }
+$effApiProbe = if ($ApiProbe) { $ApiProbe } elseif (Get-OptionalProp $defaultsCfg 'api_probe' $null) { [string]$defaultsCfg.api_probe } else { 'none' }
+$effConsole = if ($ConsoleProfile) { $ConsoleProfile } elseif (Get-OptionalProp $defaultsCfg 'console_profile' $null) { [string]$defaultsCfg.console_profile } else { 'XSS' }
+$effFrames = if ($Frames -gt 0) { $Frames } elseif (Get-OptionalProp $defaultsCfg 'frames' $null) { [int]$defaultsCfg.frames } else { 60 }
+$effDispatches = if ($Dispatches -gt 0) { $Dispatches } elseif (Get-OptionalProp $defaultsCfg 'dispatches' $null) { [int]$defaultsCfg.dispatches } else { 4 }
+$effMinPresents = if ($MinPresents -ge 0) { $MinPresents } elseif ($null -ne $validation.PSObject.Properties['min_presents']) { [int]$validation.min_presents } else { $effFrames }
+$effSampleMs = if ($SampleMs -gt 0) { $SampleMs } elseif (Get-OptionalProp $defaultsCfg 'sample_ms' $null) { [int]$defaultsCfg.sample_ms } else { 250 }
+$effTimeout = if ($TimeoutSeconds -gt 0) { $TimeoutSeconds } elseif (Get-OptionalProp $defaultsCfg 'timeout_seconds' $null) { [int]$defaultsCfg.timeout_seconds } else { 90 }
+
+$allowedModes = @(Get-OptionalProp $cfg 'modes' @())
+if ($allowedModes.Count -gt 0 -and $effMode -notin $allowedModes) {
+    throw "Unsupported mode '$effMode'. Allowed: $($allowedModes -join ', ')"
+}
+$allowedProbes = @(Get-OptionalProp $cfg 'api_probes' @())
+if ($allowedProbes.Count -gt 0 -and $effApiProbe -notin $allowedProbes) {
+    throw "Unsupported api_probe '$effApiProbe'. Allowed: $($allowedProbes -join ', ')"
+}
+if ($manifestKind -eq 'active_demo' -and $StreamingHook -and $effMode -in @('standard', 'uma-tex-linear', 'uma-tex-tiled')) {
     throw '-StreamingHook requires a UMA buffer mode (uma-buffer, uma-linear, or uma-tiled)'
 }
 
-$effRuntimeBin = if ($RuntimeBin) { [System.IO.Path]::GetFullPath($RuntimeBin) } else { Resolve-ManifestPath $cfg.runtime.default_runtime_bin }
-$effTranscoder = if ($Transcoder) { [System.IO.Path]::GetFullPath($Transcoder) } else { Resolve-ManifestPath $cfg.runtime.default_transcoder }
-$effOutRoot = if ($OutRoot) { [System.IO.Path]::GetFullPath($OutRoot) } elseif ($cfg.defaults.out_root) { Resolve-ManifestPath $cfg.defaults.out_root } else { Join-Path $manifestDir 'results' }
+$effRuntimeBin = if ($RuntimeBin) { [System.IO.Path]::GetFullPath($RuntimeBin) } else { Resolve-ManifestPath (Get-OptionalProp $runtimeCfg 'default_runtime_bin' $null) }
+$effTranscoder = if ($Transcoder) { [System.IO.Path]::GetFullPath($Transcoder) } elseif ($env:PC_COMPAT_SHADER_TRANSCODER) { [System.IO.Path]::GetFullPath($env:PC_COMPAT_SHADER_TRANSCODER) } else { Resolve-ManifestPath (Get-OptionalProp $runtimeCfg 'default_transcoder' $null) }
+$effOutRoot = if ($OutRoot) { [System.IO.Path]::GetFullPath($OutRoot) } elseif (Get-OptionalProp $defaultsCfg 'out_root' $null) { Resolve-ManifestPath ([string]$defaultsCfg.out_root) } else { Join-Path $manifestDir 'results' }
+
+# Passive / mapped title automated playtest dispatch.
+if ($manifestKind -in @('passive_title', 'mapped_title')) {
+    if (-not $passiveCfg -and -not $mappedCfg) {
+        throw "$manifestKind manifest requires a 'passive' or 'mapped' configuration."
+    }
+    $runStamp = if ($Tag) { "verify_$Tag" } else { (Get-Date).ToUniversalTime().ToString('yyyyMMdd-HHmmss-fff') + '-passive' }
+    $passiveRunDir = Join-Path $effOutRoot $runStamp
+    New-Item -ItemType Directory -Force -Path $passiveRunDir | Out-Null
+
+    $playtestScript = Join-Path $fwRoot 'passive/playtest.py'
+    $playtestArgs = @($playtestScript, '--manifest', $manifestPath, '--out-dir', $passiveRunDir)
+    if ($Tag) { $playtestArgs += @('--tag', $Tag) }
+    if ($Duration -gt 0) { $playtestArgs += @('--duration', [string]$Duration) }
+    if ($ConsoleProfile) { $playtestArgs += @('--console-profile', $ConsoleProfile) }
+    if ($UpscalerMode) { $playtestArgs += @('--upscaler-mode', $UpscalerMode) }
+    if ($Preset) { $playtestArgs += @('--preset', $Preset) }
+    if ($NativeHost) { $playtestArgs += '--native-host' }
+    if ($DebugLayer) { $playtestArgs += '--debug-layer' }
+    if ($WaitComputePrewarm) { $playtestArgs += '--wait-compute-prewarm' }
+    if ($DryRun) { $playtestArgs += '--no-launch' }
+
+    # Apply manifest default & env_map environment bindings for child commands.
+    foreach ($envGroup in @((Get-OptionalProp $defaultsCfg 'env' $null), (Get-OptionalProp $passiveCfg 'env' $null))) {
+        if ($envGroup) {
+            foreach ($entry in $envGroup.PSObject.Properties) {
+                Set-Item -Path ("Env:" + $entry.Name) -Value ([string]$entry.Value)
+            }
+        }
+    }
+    $passiveValues = @{
+        profile               = $Profile
+        hook_log              = Join-Path $passiveRunDir 'hook.txt'
+        mode                  = $effMode
+        api_probe             = $effApiProbe
+        console               = $effConsole
+        present               = if ($Present) { '1' } else { '0' }
+        frames                = [string]$effFrames
+        dispatches            = [string]$effDispatches
+        min_presents          = [string]$effMinPresents
+        sample_ms             = [string]$effSampleMs
+        timeout_seconds       = [string]$effTimeout
+        uma_initial_common    = if ($UmaInitialCommon) { '1' } else { '0' }
+        reflection_disabled   = if ($NoReflection) { '1' } else { '0' }
+        reflection_enabled    = if ($NoReflection) { '0' } else { '1' }
+        streaming             = if ($StreamingHook) { '1' } else { '0' }
+        display_probe         = if ($DisplayProbe) { '1' } else { '0' }
+        trace                 = if ($Trace) { '1' } else { '0' }
+        debug                 = if ($DebugLayer) { '1' } else { '0' }
+        memory_audit_disabled = if ($NoMemoryAudit) { '1' } else { '0' }
+        capture_every         = [string]$CaptureEvery
+    }
+    $passiveMappedEnv = Resolve-TargetEnvironment -EnvMap (Get-OptionalProp $cfg 'env_map' $null) -Values $passiveValues -Kind $manifestKind
+    foreach ($entry in $passiveMappedEnv.GetEnumerator()) {
+        Set-Item -Path ("Env:" + $entry.Key) -Value ([string]$entry.Value)
+    }
+
+    Write-Host "PASSIVE_RESULT_DIR=$passiveRunDir"
+    & python @playtestArgs
+    exit $LASTEXITCODE
+}
+
 $effD3D12Dll = if ($D3D12Dll) { [System.IO.Path]::GetFullPath($D3D12Dll) } else { $null }
 
 # Optional target build and material generation (explicit command arrays, no shell strings).
@@ -91,20 +261,26 @@ function Invoke-CommandArray([string[]]$CmdArray, [string]$WorkDir) {
     }
 }
 
-if ($Build -and $cfg.build.command) {
-    Invoke-CommandArray -CmdArray @($cfg.build.command) -WorkDir $manifestDir
+$buildCfg = Get-OptionalProp $cfg 'build' $null
+if ($Build -and (Get-OptionalProp $buildCfg 'command' $null)) {
+    Invoke-CommandArray -CmdArray @($buildCfg.command) -WorkDir $manifestDir
 }
-if ($cfg.build.materials_command) {
-    Invoke-CommandArray -CmdArray @($cfg.build.materials_command) -WorkDir $manifestDir
+if (Get-OptionalProp $buildCfg 'materials_command' $null) {
+    Invoke-CommandArray -CmdArray @($buildCfg.materials_command) -WorkDir $manifestDir
 }
 
-$packDir = Resolve-ManifestPath $cfg.shaders.pack_dir
-$packPath = if ($packDir -and $cfg.shaders.pack_name) { Join-Path $packDir $cfg.shaders.pack_name } else { $null }
-if ($Translate -and $packDir -and $cfg.shaders.inputs) {
-    $shaderInputs = @($cfg.shaders.inputs | ForEach-Object { Resolve-ManifestPath $_ })
-    $maxWave = if ($cfg.shaders.max_wave) { [int]$cfg.shaders.max_wave } else { 32 }
-    $jobs = if ($cfg.shaders.jobs) { [int]$cfg.shaders.jobs } else { 3 }
-    Invoke-ShaderTranslation -TranscoderPath $effTranscoder -PackDir $packDir -PackName $cfg.shaders.pack_name -ShaderInputs $shaderInputs -MaxWave $maxWave -Jobs $jobs
+$shadersCfg = Get-OptionalProp $cfg 'shaders' $null
+$packDir = Resolve-ManifestPath (Get-OptionalProp $shadersCfg 'pack_dir' $null)
+$packName = Get-OptionalProp $shadersCfg 'pack_name' $null
+$packPath = if ($packDir -and $packName) { Join-Path $packDir $packName } else { $null }
+if ($Translate -and $packDir -and (Get-OptionalProp $shadersCfg 'inputs' $null)) {
+    if ([string]::IsNullOrWhiteSpace($effTranscoder)) {
+        throw '-Translate requires -Transcoder <path>, PC_COMPAT_SHADER_TRANSCODER, or runtime.default_transcoder in manifest.'
+    }
+    $shaderInputs = @($shadersCfg.inputs | ForEach-Object { Resolve-ManifestPath $_ })
+    $maxWave = if (Get-OptionalProp $shadersCfg 'max_wave' $null) { [int]$shadersCfg.max_wave } else { 32 }
+    $jobs = if (Get-OptionalProp $shadersCfg 'jobs' $null) { [int]$shadersCfg.jobs } else { 3 }
+    Invoke-ShaderTranslation -TranscoderPath $effTranscoder -PackDir $packDir -PackName $packName -ShaderInputs $shaderInputs -MaxWave $maxWave -Jobs $jobs
 }
 if (!$SkipHost -and $packPath -and !(Test-Path -LiteralPath $packPath)) {
     throw "Missing PCSH pack '$packPath'; pass -Translate to build it"
@@ -125,11 +301,12 @@ $validatorPy = Join-Path $fwRoot 'validators/validate_run.py'
 $comparePy = Join-Path $fwRoot 'validators/compare_bmp.py'
 $reportPy = Join-Path $fwRoot 'reports/report.py'
 
-$pcExe = Resolve-ManifestPath $cfg.executables.pc
-$xboxExeSrc = Resolve-ManifestPath $cfg.executables.xbox
-$hookDllSrc = Resolve-ManifestPath $cfg.executables.hook_dll
-$computeShaderPath = Resolve-ManifestPath $cfg.shaders.compute_shader
-$materialsDir = Resolve-ManifestPath $cfg.build.materials_dir
+$execCfg = Get-OptionalProp $cfg 'executables' $null
+$pcExe = Resolve-ManifestPath (Get-OptionalProp $execCfg 'pc' $null)
+$xboxExeSrc = Resolve-ManifestPath (Get-OptionalProp $execCfg 'xbox' $null)
+$hookDllSrc = Resolve-ManifestPath (Get-OptionalProp $execCfg 'hook_dll' $null)
+$computeShaderPath = Resolve-ManifestPath (Get-OptionalProp $shadersCfg 'compute_shader' $null)
+$materialsDir = Resolve-ManifestPath (Get-OptionalProp $buildCfg 'materials_dir' $null)
 
 $runtimeGitRoot = if ($effD3D12Dll) { Split-Path -Parent $effD3D12Dll } else { $effRuntimeBin }
 $gitMeta = [ordered]@{
@@ -151,7 +328,7 @@ function Invoke-SingleRun([int]$IterIndex) {
 
     $copiedRuntime = @()
     if (!$SkipHost) {
-        foreach ($name in @($cfg.runtime.required_files)) {
+        foreach ($name in @(Get-OptionalProp $runtimeCfg 'required_files' @())) {
             $src = Join-Path $effRuntimeBin $name
             $dst = Join-Path $hostDir $name
             Copy-Item -LiteralPath $src -Destination $dst -Force
@@ -168,10 +345,10 @@ function Invoke-SingleRun([int]$IterIndex) {
         }
     }
 
-    $guestExe = Join-Path $hostDir ([System.IO.Path]::GetFileName($xboxExeSrc))
+    $guestExe = if ($xboxExeSrc) { Join-Path $hostDir ([System.IO.Path]::GetFileName($xboxExeSrc)) } else { $null }
     $hookDll = if ($hookDllSrc) { Join-Path $hostDir ([System.IO.Path]::GetFileName($hookDllSrc)) } else { $null }
     $hostExe = Join-Path $hostDir 'boxpcxs-host.exe'
-    if (!$SkipHost) {
+    if (!$SkipHost -and $xboxExeSrc) {
         Copy-Item -LiteralPath $xboxExeSrc -Destination $guestExe -Force
         if ($hookDllSrc -and (Test-Path -LiteralPath $hookDllSrc)) {
             Copy-Item -LiteralPath $hookDllSrc -Destination $hookDll -Force
@@ -180,8 +357,9 @@ function Invoke-SingleRun([int]$IterIndex) {
 
     # Apply manifest default environment, then framework profile and scenario overrides.
     $envSnapshot = [ordered]@{}
-    if ($cfg.defaults.env) {
-        foreach ($prop in $cfg.defaults.env.PSObject.Properties) {
+    $defaultEnvObj = Get-OptionalProp $defaultsCfg 'env' $null
+    if ($defaultEnvObj) {
+        foreach ($prop in $defaultEnvObj.PSObject.Properties) {
             Set-Item -Path ("Env:" + $prop.Name) -Value ([string]$prop.Value)
             $envSnapshot[$prop.Name] = [string]$prop.Value
         }
@@ -199,29 +377,45 @@ function Invoke-SingleRun([int]$IterIndex) {
         PC_COMPAT_FSR_XBOX_HOOK_GAME           = '0'
         PC_COMPAT_XMEM_AUDIT                   = $profileSwitches.xmem_audit
         PC_COMPAT_TITLE_HOOKS_DLL              = if ($hookDll) { $hookDll } else { '' }
-        XBOX_VOXEL_DEMO_MODE                   = $effMode
-        XBOX_VOXEL_DEMO_API_PROBE              = $effApiProbe
-        XBOX_VOXEL_DEMO_UMA_COMMON             = if ($UmaInitialCommon) { '1' } else { '0' }
-        XBOX_VOXEL_DEMO_REFLECTIONS            = if ($NoReflection) { '0' } else { '1' }
-        XBOX_VOXEL_DEMO_STREAMING              = if ($StreamingHook) { '1' } else { '0' }
-        XBOX_VOXEL_DEMO_DISPLAY                = if ($DisplayProbe) { '1' } else { '0' }
-        XBOX_VOXEL_DEMO_PRESENT                = if ($Present) { '1' } else { '0' }
-        XBOX_VOXEL_DEMO_CAPTURE_EVERY          = [string]$CaptureEvery
-        XBOX_VOXEL_DEMO_FRAMES                 = [string]$effFrames
-        XBOX_VOXEL_DEMO_DISPATCHES             = [string]$effDispatches
+    }
+    $targetValues = @{
+        profile               = $Profile
+        mode                  = $effMode
+        api_probe             = $effApiProbe
+        console               = $effConsole
+        sample_ms             = [string]$effSampleMs
+        timeout_seconds       = [string]$effTimeout
+        min_presents          = [string]$effMinPresents
+        uma_initial_common    = if ($UmaInitialCommon) { '1' } else { '0' }
+        reflection_disabled   = if ($NoReflection) { '1' } else { '0' }
+        reflection_enabled    = if ($NoReflection) { '0' } else { '1' }
+        streaming             = if ($StreamingHook) { '1' } else { '0' }
+        display_probe         = if ($DisplayProbe) { '1' } else { '0' }
+        trace                 = if ($Trace) { '1' } else { '0' }
+        debug                 = if ($DebugLayer) { '1' } else { '0' }
+        memory_audit_disabled = if ($NoMemoryAudit) { '1' } else { '0' }
+        present               = if ($Present -or $Action -eq 'play') { '1' } else { '0' }
+        capture_every         = [string]$CaptureEvery
+        frames                = [string]$effFrames
+        dispatches            = [string]$effDispatches
+    }
+    $mappedTargetEnv = Resolve-TargetEnvironment -EnvMap (Get-OptionalProp $cfg 'env_map' $null) -Values $targetValues -Kind $manifestKind
+    foreach ($entry in $mappedTargetEnv.GetEnumerator()) {
+        $runtimeEnv[$entry.Key] = [string]$entry.Value
     }
     foreach ($kv in $runtimeEnv.GetEnumerator()) {
         Set-Item -Path ("Env:" + $kv.Key) -Value ([string]$kv.Value)
         $envSnapshot[$kv.Key] = [string]$kv.Value
     }
 
-    $scenarioLine = "profile=$Profile mode=$effMode api_probe=$effApiProbe uma_initial_common=$UmaInitialCommon present=$Present frames=$effFrames dispatches=$effDispatches reflection_disabled=$NoReflection console=$effConsole streaming=$StreamingHook display_probe=$DisplayProbe trace=$($profileSwitches.trace -eq '1') debug=$($profileSwitches.debug -eq '1') sample_ms=$effSampleMs capture_every=$CaptureEvery memory_audit_disabled=$($profileSwitches.xmem_audit -eq '0')"
+    $scenarioLine = "profile=$Profile mode=$effMode api_probe=$effApiProbe uma_initial_common=$UmaInitialCommon present=$($Present -or $Action -eq 'play') frames=$effFrames dispatches=$effDispatches reflection_disabled=$NoReflection console=$effConsole streaming=$StreamingHook display_probe=$DisplayProbe trace=$($profileSwitches.trace -eq '1') debug=$($profileSwitches.debug -eq '1') sample_ms=$effSampleMs capture_every=$CaptureEvery memory_audit_disabled=$($profileSwitches.xmem_audit -eq '0')"
     Set-Content -Encoding ascii -LiteralPath (Join-Path $runDir 'scenario.txt') -Value $scenarioLine
 
     $meta = [ordered]@{
         schema_version = 1
         target_name    = $cfg.name
         manifest       = $manifestPath
+        action         = $Action
         profile        = $Profile
         timestamp_utc  = (Get-Date).ToUniversalTime().ToString('o')
         git            = $gitMeta
@@ -234,7 +428,11 @@ function Invoke-SingleRun([int]$IterIndex) {
         $stageDir = Join-Path $runDir $StageName
         $env:PC_COMPAT_TELEMETRY_FILE = Join-Path $stageDir 'telemetry.txt'
         $hookLog = Join-Path $stageDir 'hook.txt'
-        $env:XBOX_VOXEL_DEMO_HOOK_LOG = $hookLog
+        $hookEnv = Resolve-TargetEnvironment -EnvMap (Get-OptionalProp $cfg 'env_map' $null) -Values @{ hook_log = $hookLog } -Kind $manifestKind
+        foreach ($entry in $hookEnv.GetEnumerator()) {
+            Set-Item -Path ("Env:" + $entry.Key) -Value ([string]$entry.Value)
+            $envSnapshot[$entry.Key] = [string]$entry.Value
+        }
         if ($ArchiveFromHost) {
             Get-ChildItem -LiteralPath $hostDir -Filter 'frame*.bmp' -File -ErrorAction SilentlyContinue | Remove-Item -Force
             $hostRes = Join-Path $hostDir 'result.json'
@@ -278,21 +476,28 @@ function Invoke-SingleRun([int]$IterIndex) {
             '--exit-code', [string]$procRec.exit_code,
             '--expected-frames', [string]$effFrames
         )
-        if ($cfg.validation.expected_checks) {
-            $valArgs += @('--expected-scenario', [string]$effMode, '--expected-dispatches', [string]$effDispatches, '--expected-checks-json', ($cfg.validation.expected_checks | ConvertTo-Json -Compress))
+        $expectedScenario = if (Get-OptionalProp $validation 'expected_scenario' $null) { [string]$validation.expected_scenario } elseif (Get-OptionalProp $validation 'expected_checks' $null) { $effMode } else { $null }
+        $expectedDispatchCount = if ($null -ne $validation.PSObject.Properties['expected_dispatches']) { [int]$validation.expected_dispatches } elseif (Get-OptionalProp $validation 'expected_checks' $null) { $effDispatches } else { $null }
+        if ($expectedScenario) { $valArgs += @('--expected-scenario', $expectedScenario) }
+        if ($null -ne $expectedDispatchCount) { $valArgs += @('--expected-dispatches', [string]$expectedDispatchCount) }
+        if (Get-OptionalProp $validation 'expected_checks' $null) {
+            $valArgs += @('--expected-checks-json', ($validation.expected_checks | ConvertTo-Json -Compress))
         }
-        if ($Present) { $valArgs += '--require-present' }
-        if ($cfg.validation -and $cfg.validation.require_frame_bmp -eq $false) { $valArgs += '--no-require-frame-bmp' }
+        if ($Present -or $Action -eq 'play' -or (Get-OptionalProp $validation 'require_present' $false)) {
+            $valArgs += '--require-present'
+            $valArgs += @('--min-presents', [string]$effMinPresents)
+        }
+        if ((Get-OptionalProp $validation 'require_frame_bmp' $true) -eq $false) { $valArgs += '--no-require-frame-bmp' }
         if ($ArchiveFromHost) {
             $valArgs += @('--hook-log', $hookLog)
-            foreach ($pat in @($cfg.validation.required_hook_patterns)) {
+            foreach ($pat in @(Get-OptionalProp $validation 'required_hook_patterns' @())) {
                 $valArgs += @('--hook-pattern', [string]$pat)
             }
-            if ($DisplayProbe -and $cfg.validation.display_hook_pattern) {
-                $valArgs += @('--display-probe', '--display-hook-pattern', [string]$cfg.validation.display_hook_pattern)
+            if ($DisplayProbe -and (Get-OptionalProp $validation 'display_hook_pattern' $null)) {
+                $valArgs += @('--display-probe', '--display-hook-pattern', [string]$validation.display_hook_pattern)
             }
-            if ($StreamingHook -and $cfg.validation.streaming_hook_pattern) {
-                $valArgs += @('--streaming-hook', '--streaming-hook-pattern', [string]$cfg.validation.streaming_hook_pattern)
+            if ($StreamingHook -and (Get-OptionalProp $validation 'streaming_hook_pattern' $null)) {
+                $valArgs += @('--streaming-hook', '--streaming-hook-pattern', [string]$validation.streaming_hook_pattern)
             }
         }
         & python @valArgs | ForEach-Object { Write-Host $_ }
@@ -300,6 +505,18 @@ function Invoke-SingleRun([int]$IterIndex) {
     }
 
     Write-Host "RESULT_DIR=$runDir"
+
+    # Quick single-stage run for active_demo -Action launch / play.
+    if ($Action -eq 'launch' -or $Action -eq 'play') {
+        if ($SkipHost) {
+            $pcExit = Invoke-TargetStage -StageName 'pc' -ShortName 'pc' -Exe $pcExe -TargetArgs @([string]$effFrames, [string]$effDispatches) -WorkDir (Join-Path $runDir 'pc') -DirectTarget
+            return [ordered]@{ run_dir = $runDir; exit_code = $pcExit }
+        }
+        $guestArgs = @('play-exe', ('"' + $guestExe + '"'))
+        $hostExit = Invoke-TargetStage -StageName 'xbox-cold' -ShortName 'run' -Exe $hostExe -TargetArgs $guestArgs -WorkDir (Join-Path $runDir 'xbox-cold') -ArchiveFromHost
+        return [ordered]@{ run_dir = $runDir; exit_code = $hostExit }
+    }
+
     $pcExit = 0
     if (!$SkipPc -and $pcExe -and (Test-Path -LiteralPath $pcExe)) {
         $pcExit = Invoke-TargetStage -StageName 'pc' -ShortName 'pc' -Exe $pcExe -TargetArgs @([string]$effFrames, [string]$effDispatches) -WorkDir (Join-Path $runDir 'pc') -DirectTarget
@@ -318,7 +535,7 @@ function Invoke-SingleRun([int]$IterIndex) {
         $gfxPreExit = $preRes.graphics_exit
         $hotExit = Invoke-TargetStage -StageName 'xbox-warm' -ShortName 'warm' -Exe $hostExe -TargetArgs $guestArgs -WorkDir (Join-Path $runDir 'xbox-warm') -ArchiveFromHost
 
-        $hashPaths = @($copiedRuntime) + @($hookDll, $guestExe, $pcExe, $packPath, $effTranscoder)
+        $hashPaths = @(@($copiedRuntime) + @($hookDll, $guestExe, $pcExe, $packPath, $effTranscoder) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
         [void](Write-BinaryHashManifest -Paths $hashPaths -OutDir $runDir)
         Write-Host "BENCHMARK pc=$pcExit xbox_cold=$coldExit compute_prewarm=$warmPreExit graphics_prewarm=$gfxPreExit xbox_warm=$hotExit"
 

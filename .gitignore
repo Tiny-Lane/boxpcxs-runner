@@ -1,4 +1,6 @@
 results/
+build/
+**/build/
 __pycache__/
 *.pyc
 *.dll
@@ -7,3 +9,6 @@ __pycache__/
 *.bmp
 *.pdb
 *.log
+*.obj
+*.ilk
+*.rsp

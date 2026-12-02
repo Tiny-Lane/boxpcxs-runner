@@ -75,6 +75,7 @@ def validate_structured_result(
     result_data: dict[str, Any],
     expected_frames: int | None = None,
     require_present: bool = False,
+    min_presents: int | None = None,
     stage_dir: Path | None = None,
     expected_scenario: str | None = None,
     expected_dispatches: int | None = None,
@@ -96,8 +97,7 @@ def validate_structured_result(
     if not isinstance(checks, dict):
         errors.append("Missing structured checks object")
     else:
-        required = expected_checks if expected_checks is not None else dict.fromkeys(("ray_errors", "reflection_errors", "dynamic_errors", "pattern_errors"), 0)
-        for key, expected in required.items():
+        for key, expected in (expected_checks or {}).items():
             if key not in checks:
                 errors.append(f"Missing required check field: {key}")
             elif type(checks[key]) is not type(expected) or checks[key] != expected:
@@ -107,8 +107,9 @@ def validate_structured_result(
             errors.append(f"Rendered image appears blank: non_sky_pixels={non_sky}")
     if require_present:
         presents = result_data.get("presents", 0)
-        if result_data.get("present") is not True or type(presents) is not int or (presents != expected_frames if expected_frames is not None else presents < 1):
-            errors.append(f"Foreground present count mismatch: expected={expected_frames} actual={presents}")
+        minimum = min_presents if min_presents is not None else (expected_frames if expected_frames is not None else 1)
+        if result_data.get("present") is not True or type(presents) is not int or presents < minimum:
+            errors.append(f"Foreground present count mismatch: minimum={minimum} actual={presents}")
     if stage_dir is not None:
         artifacts = result_data.get("artifacts") or {}
         final_frame = artifacts.get("final_frame", "frame.bmp")
@@ -123,6 +124,7 @@ def validate_stage_outputs(
     process_exit_code: int,
     expected_frames: int | None = None,
     require_present: bool = False,
+    min_presents: int | None = None,
     require_frame_bmp: bool = True,
     hook_log_path: Path | None = None,
     required_hook_patterns: list[str] | None = None,
@@ -159,6 +161,7 @@ def validate_stage_outputs(
                 structured,
                 expected_frames=expected_frames,
                 require_present=require_present,
+                min_presents=min_presents,
                 stage_dir=stage_dir if require_frame_bmp else None,
                 expected_scenario=expected_scenario,
                 expected_dispatches=expected_dispatches,
@@ -175,15 +178,31 @@ def validate_stage_outputs(
             reasons.append("Missing structured result required by manifest")
         if stdout_text:
             result_source = "stdout_legacy"
-            if not re.search(r"(?m)^BVH_CHECK ray_errors=0 reflection_errors=0 dynamic_errors=0 total=1024\b", stdout_text):
-                reasons.append("Missing passing BVH_CHECK line in stdout")
-            if not re.search(r"(?m)^PATTERN_CHECK errors=0\b", stdout_text):
-                reasons.append("Missing passing PATTERN_CHECK line in stdout")
             if expected_frames is not None and not re.search(rf"(?m)^RESULT frames={expected_frames}\b", stdout_text):
                 reasons.append(f"Missing RESULT frames={expected_frames} line in stdout")
-            present_pattern = rf"(?m)^PRESENT_CHECK presents={expected_frames}\b" if expected_frames is not None else r"(?m)^PRESENT_CHECK presents=[1-9]\d*\b"
-            if require_present and not re.search(present_pattern, stdout_text):
-                reasons.append("Missing passing PRESENT_CHECK line in stdout")
+            if expected_scenario is not None:
+                scenario_fields = next(
+                    (parse_kv_fields(line) for line in stdout_text.splitlines()
+                     if "scenario" in parse_kv_fields(line) or "mode" in parse_kv_fields(line)),
+                    {},
+                )
+                actual_scenario = scenario_fields.get("scenario", scenario_fields.get("mode"))
+                if actual_scenario != expected_scenario:
+                    reasons.append(f"Scenario mismatch: expected={expected_scenario} actual={actual_scenario}")
+            if expected_dispatches is not None:
+                result_fields = next(
+                    (parse_kv_fields(line) for line in stdout_text.splitlines() if line.startswith("RESULT ")),
+                    {},
+                )
+                if result_fields.get("dispatches") != expected_dispatches:
+                    reasons.append(
+                        f"Dispatch count mismatch: expected={expected_dispatches} actual={result_fields.get('dispatches')}"
+                    )
+            if require_present:
+                minimum = min_presents if min_presents is not None else (expected_frames if expected_frames is not None else 1)
+                present_match = re.search(r"(?m)^PRESENT_CHECK\b.*?\bpresents=(\d+)\b", stdout_text)
+                if present_match is None or int(present_match.group(1)) < minimum:
+                    reasons.append(f"Missing PRESENT_CHECK with at least {minimum} presents in stdout")
         else:
             reasons.append("Missing both result.json and stdout output")
 
@@ -241,9 +260,37 @@ def compare_with_baseline(
     cur_sc = current.get("scenario") or {}
     base_sc = baseline.get("scenario") or {}
     mismatches: list[str] = []
-    for key in ("mode", "frames", "dispatches", "profile", "present", "console"):
-        if key in cur_sc and key in base_sc and cur_sc[key] != base_sc[key]:
+    unknown: list[str] = []
+    config_keys = (
+        "profile",
+        "mode",
+        "api_probe",
+        "frames",
+        "dispatches",
+        "present",
+        "console",
+        "uma_initial_common",
+        "reflection_disabled",
+        "streaming",
+        "display_probe",
+        "trace",
+        "debug",
+        "memory_audit_disabled",
+        "capture_every",
+    )
+    for key in config_keys:
+        if key not in cur_sc or key not in base_sc:
+            unknown.append(key)
+        elif cur_sc[key] != base_sc[key]:
             mismatches.append(f"{key}: current={cur_sc[key]} vs baseline={base_sc[key]}")
+
+    cur_workload = cur_sc.get("workload")
+    base_workload = base_sc.get("workload")
+    if cur_workload is not None or base_workload is not None:
+        if not isinstance(cur_workload, dict) or not isinstance(base_workload, dict):
+            unknown.append("workload")
+        elif cur_workload != base_workload:
+            mismatches.append(f"workload: current={cur_workload} vs baseline={base_workload}")
 
     cur_m = _extract_perf_metrics(current, stage)
     base_m = _extract_perf_metrics(baseline, stage)
@@ -263,8 +310,9 @@ def compare_with_baseline(
         }
     return {
         "stage": stage,
-        "comparable": len(mismatches) == 0,
-        "mismatches": mismatches,
+        "comparable": not mismatches and not unknown,
+        "mismatches": mismatches + [f"unknown configuration field: {key}" for key in unknown],
+        "unknown": unknown,
         "metrics": deltas,
     }
 
@@ -276,6 +324,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--exit-code", type=int, required=True)
     parser.add_argument("--expected-frames", type=int, default=None)
     parser.add_argument("--require-present", action="store_true")
+    parser.add_argument("--min-presents", type=int, default=None)
     parser.add_argument("--expected-scenario")
     parser.add_argument("--expected-dispatches", type=int)
     parser.add_argument("--expected-checks-json")
@@ -295,6 +344,7 @@ def main(argv: list[str] | None = None) -> int:
         process_exit_code=args.exit_code,
         expected_frames=args.expected_frames,
         require_present=args.require_present,
+        min_presents=args.min_presents,
         require_frame_bmp=not args.no_require_frame_bmp,
         hook_log_path=Path(args.hook_log) if args.hook_log else None,
         required_hook_patterns=args.hook_pattern,

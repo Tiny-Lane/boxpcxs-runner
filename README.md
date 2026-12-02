@@ -1,39 +1,60 @@
-# BoxPCXS Test Framework
+# BoxPCXS Runner
 
-Standalone verification and performance benchmark layer for BoxPCXS targets (Xbox Voxel Demo and future title adapters).
+Unified, target-agnostic runner, diagnostic launcher, shader PSO precompiler, and automated test framework for [BoxPCXS](https://github.com/Tiny-Lane/boxpcxs). Targets supply only a declarative `runner-manifest.json`, optional title hooks, and target-specific scenarios/caches.
 
-**Dependency direction:** `boxpcxs-test -> target manifest / built artifacts -> boxpcxs`. BoxPCXS has zero dependency on this repository.
+## Architecture & Entry Points
 
-## Structure
+- `run.ps1` -- single entry point supporting `-Action test | launch | play | precompile | analyze` across `active_demo`, `mapped_title`, and `passive_title` manifests.
+- `mapped/launch_mapped.ps1` -- generic manifest-driven GDKX mapped-package runner (stages a read-only layout onto a temporary subst drive, applies compatibility DLLs, title hooks, shader pack / INI configuration, optional `-NativeHost`, `-Playable` profile, named presets, and `-DryRun`).
+- `diag/build.ps1` -- builds the generic exception/crash diagnostic launcher at `diag/build/launch_diag.exe` (consuming `page_audit_ring.h` from the sibling BoxPCXS tree).
+- `passive/playtest.py` -- automated playtest orchestrator with Win32 window discovery, PrintWindow capture, process-memory sampling, scheduled live input, and `--manifest` / `--analyze-only` support.
+- `passive/telemetry_analysis.py` -- parses BoxPCXS telemetry timelines and produces structured reports (exec-list subphases, VRAM peak/steady, descriptor pool, UMA/material stats, indirect clamp batching, FSR Xbox counters, phase profile).
+- `pipeline/precompile_shaders/Precompile-Shaders.ps1` -- offline D3D12 `PipelineLibrary` / driver-cache PSO prewarmer (`pipeline/precompile_shaders/build.ps1` builds `precompile_shaders.exe`).
+- `runner/`, `collectors/`, `validators/`, `reports/`, `schemas/` -- process isolation, manifest `env_map` binding, structured result & BMP pixel validation, Markdown/JSON reporting, and baseline comparison.
 
-- `run.ps1`: Single entry point reading a Manifest V1 JSON file and isolating each run directory.
-- `runner/process.ps1`: Child process execution, real target PID discovery, memory sampling, timeout and process-tree cleanup.
-- `collectors/telemetry.ps1`: Git provenance, host GPU/driver metadata, and binary SHA-256 manifests.
-- `pipeline/prewarm.ps1`: External PCSH shader transcoder invocation and Compute/Graphics PSO replay prewarm.
-- `validators/compare_bmp.py`: Zero-dependency 32-bit BMP pixel comparison.
-- `validators/validate_run.py`: Structured `result.json` V1 validation, legacy stdout fallback, nested telemetry parsing, and baseline comparison.
-- `reports/report.py`: Unified `report.json` / `report.md` and repeat-run aggregation.
-- `schemas/`: Manifest V1 and Result V1 JSON schemas.
-- `tests/test_framework.py`: Framework behavior regression tests.
+## Manifest Contract (`schemas/manifest.v1.json`)
+
+- **`active_demo`**: declares `executables`, optional `build` & `shaders`, explicit `env_map` (mapping runner options to target environment variables), `modes`, `api_probes`, and `validation` (`expected_checks`, `min_presents`, hook patterns).
+- **`mapped_title`**: declares `mapped` (`game_root`, `layout_glob`, `target_exe`, `archive_extensions`, `extra_entries`, `subst_drive`, `package_id`, `title_hooks_dll`, `config_ini`, `default_shader_pack`, `default_pso_cache_dir`, `presets`) and optional `passive` playtest defaults (`scenario`, `window_title`, `window_class`, `duration_seconds`).
+- **`passive_title`**: declares custom `passive.launch_script` or `passive.launch_command` alongside optional scenario and telemetry metadata.
 
 ## Profiles
 
-| Profile | Phase Profile | Shader Audit | XMem Audit | Trace | D3D12 Debug | Intended use |
-| --- | :---: | :---: | :---: | :---: | :---: | --- |
-| `Release` | 0 | 0 | 0 | 0 | 0 | Pure frame-time / memory baseline |
-| `Performance` | 1 | 0 | 0 | 0 | 0 | Performance A/B with lightweight phase telemetry |
-| `Diagnostic` | 1 | 1 | 1 | 0 | 0 | Full correctness + hook/audit diagnostics |
-| `Debug` | 1 | 1 | 1 | 0 | 1 | D3D12 Debug Layer validation |
+| Profile | Phase Profile | Shader Audit | XMem Audit | Trace | D3D12 Debug |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| `Release` | 0 | 0 | 0 | 0 | 0 |
+| `Performance` | 1 | 0 | 0 | 0 | 0 |
+| `Diagnostic` | 1 | 1 | 1 | 0 | 0 |
+| `Debug` | 1 | 1 | 1 | 0 | 1 |
 
 ## Usage
 
 ```powershell
-# Run framework self-tests
+# Run framework & prewarm regression tests
+pwsh -NoProfile -File tests/test_manifest_env.ps1
 python -m unittest discover -s tests -v
+python -m unittest discover -s pipeline/precompile_shaders -p "test_*.py" -v
 
-# Run Xbox Voxel Demo foreground pure-UMA texture test
-pwsh -NoProfile -File run.ps1 -Manifest ..\gdkx-3d-demo\test-manifest.json -Profile Performance -Mode uma-tex-tiled -Present -Frames 120 -Dispatches 4
+# Build diagnostic launcher and offline PSO precompiler
+pwsh -NoProfile -File diag/build.ps1
+pwsh -NoProfile -File pipeline/precompile_shaders/build.ps1
 
-# Run performance benchmark against a previous baseline
-pwsh -NoProfile -File run.ps1 -Manifest ..\gdkx-3d-demo\test-manifest.json -Profile Performance -Mode standard -Frames 2200 -Dispatches 32 -D3D12Dll ..\boxpcxs\d3d12_xs\build_ninja\d3d12_xs.dll -Baseline ..\gdkx-3d-demo\results\<prev>
+# Run an active demo benchmark / validation suite
+pwsh -NoProfile -File run.ps1 -Manifest ../xbox-voxel-demo-runner/runner-manifest.json -Mode uma-heavy-stress -Profile Performance
+
+# Launch or play a mapped GDKX title from its runner-manifest.json
+pwsh -NoProfile -File run.ps1 -Manifest path/to/runner-manifest.json -Action play
+pwsh -NoProfile -File run.ps1 -Manifest path/to/runner-manifest.json -Action launch -NativeHost -TimeoutSeconds 150
+
+# Run automated playtest or read-only telemetry analysis for a mapped/passive title
+pwsh -NoProfile -File run.ps1 -Manifest path/to/runner-manifest.json -Action test -NativeHost -Duration 150
+pwsh -NoProfile -File run.ps1 -Manifest path/to/runner-manifest.json -Action analyze -AnalyzeDir path/to/verify_dir
+
+# Run offline PSO precompilation using manifest defaults
+pwsh -NoProfile -File run.ps1 -Manifest path/to/runner-manifest.json -Action precompile -NativeHost -PrecompileArgs @('-KnownCompute', '-Processes', '4')
 ```
+
+## Further Documentation
+
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) -- multi-repo boundaries, manifest contract, verification rules, and target onboarding
+- [docs/VOXEL_DEMO_HISTORY.md](docs/VOXEL_DEMO_HISTORY.md) -- archived baseline progression for `xbox-voxel-demo`

@@ -45,7 +45,7 @@ RGB 518400 像素：PC 对 cold/warm 均 518398 完全相同，2 个不同，1 �
 
 ### BVH 与反射
 
-2026 个方块、4051 个节点、129632 B。软件 stackless BVH 遍历，1,024 条垂直射线和 1,024 条反射射线与独立 CPU brute-force 参考均零错误。Standard 60 帧最终画面 PC/Xbox 不同 3906/518400 像素（>2:1605，>10:2，最大73，MAE 0.0104353/255）；关闭反射后仍有3906个不同像素，故不能归因于反射。冷/热像素完全一致。运行目录 `20261202-114625-789`、`20261202-114639-928`。不声称实现 GTA 光照或硬件 BVH。GDKX 261000 cs_6_5 RayQuery 编译报 AllocateRayQuery unsupported，-noprecompile 同样失败；按用户要求暂停硬件 DXR，编译探针不进入常规构建。不列为兼容层缺陷。
+2026 个方块、4051 个节点、129632 B。软件 stackless BVH 遍历，1,024 条垂直射线和 1,024 条反射射线与独立 CPU brute-force 参考均零错误。Standard 60 帧最终画面 PC/Xbox 不同 3906/518400 像素（>2:1605，>10:2，最大73，MAE 0.0104353/255）；关闭反射后仍有3906个不同像素，故不能归因于反射。冷/热像素完全一致。运行目录 `20261202-114625-789`、`20261202-114639-928`。不声称实现完整 AAA 光照或硬件 BVH。GDKX 261000 cs_6_5 RayQuery 编译报 AllocateRayQuery unsupported，-noprecompile 同样失败；按用户要求暂停硬件 DXR，编译探针不进入常规构建。不列为兼容层缺陷。
 
 ### BCPack
 
@@ -100,7 +100,7 @@ Standard 2200帧/32 dispatch `20261202-122744-345`，全部阶段通过；warm t
 
 ## 2026-12-02 独立测试层迁移、三项 API 探针与前台纯 UMA 纹理渲染验收
 
-本仓库已将运行监控、图像比对与报告生成剥离至独立测试层 [Tiny-Lane/boxpcxs-test](https://github.com/Tiny-Lane/boxpcxs-test)，仅保留 `test-manifest.json` 与薄转发包装 `benchmark.ps1`；清理重复的 `compare.py` 与 `runner/`，拆出 `workload.h`，并新增纯 UMA 纹理模式（`uma-tex-linear` / `uma-tex-tiled`）、结构化 `result.json` 输出与前台 `-Present`（`PresentX` + UMA color RT）支持。
+本仓库已将运行监控、图像比对与报告生成剥离至独立运行/测试引擎 [Tiny-Lane/boxpcxs-runner](https://github.com/Tiny-Lane/boxpcxs-runner)，并将 Demo 专属的运行适配、Title Hooks 与 `runner-manifest.json` 独立至 [Tiny-Lane/xbox-voxel-demo-runner](https://github.com/Tiny-Lane/xbox-voxel-demo-runner)；清理重复的 `compare.py` 与 `runner/`，拆出 `workload.h`，并新增纯 UMA 纹理模式（`uma-tex-linear` / `uma-tex-tiled`）、结构化 `result.json` 输出与前台 `-Present`（`PresentX` + UMA color RT）支持。
 
 在 BoxPCXS 合并 `4ceb4df`（`DEMO-PERF-01` 普通 SRV 负缓存 + XMem 私有 64 KiB WriteWatch）、`292ce6e`（Compute Dispatch UAV 屏障合并）、`bfe553b`（`DEMO-DEVICE-01`）、`11be663`（`DEMO-CLEAR-01`）、`1457ecb`（`DEMO-LIST-01`）以及 Lazy 描述符状态/表扫描 `ListRefreshMemo` 收尾后，最新复测结果如下：
 
