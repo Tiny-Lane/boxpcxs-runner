@@ -27,6 +27,15 @@ def parse_kv_fields(line: str) -> dict[str, Any]:
     return {k: parse_scalar(v) for k, v in KV.findall(line)}
 
 
+def _strip_unmatched_closers(value: str) -> str:
+    cleaned = value
+    while cleaned.endswith(")") and cleaned.count(")") > cleaned.count("("):
+        cleaned = cleaned[:-1]
+    while cleaned.endswith("]") and cleaned.count("]") > cleaned.count("["):
+        cleaned = cleaned[:-1]
+    return cleaned
+
+
 def parse_telemetry_fields(body: str) -> dict[str, Any]:
     # Preserve named telemetry groups such as tbl(...), bindless(...), tableOpt(...), skip(...).
     result: dict[str, Any] = {}
@@ -34,12 +43,12 @@ def parse_telemetry_fields(body: str) -> dict[str, Any]:
         if group.start() > 0 and body[group.start() - 1] == "=":
             continue
         for key, value in parse_kv_fields(group.group(2)).items():
-            cleaned = value.rstrip(")]") if isinstance(value, str) else value
+            cleaned = _strip_unmatched_closers(value) if isinstance(value, str) else value
             result[f"{group.group(1)}.{key}"] = parse_scalar(str(cleaned))
     for key, value in parse_kv_fields(body).items():
         if any(k.endswith("." + key) for k in result):
             continue
-        cleaned = value.rstrip(")]") if isinstance(value, str) else value
+        cleaned = _strip_unmatched_closers(value) if isinstance(value, str) else value
         result[key] = parse_scalar(str(cleaned)) if isinstance(cleaned, str) else cleaned
     result["_raw"] = body
     return result

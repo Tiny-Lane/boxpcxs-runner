@@ -119,9 +119,11 @@ class BoxPcXsTestFrameworkTests(unittest.TestCase):
         raw = (
             "[pc_compat][phase_profile] closes=2048 computeDispatches=65504 compute=298.26ms\n"
             "[pc_compat][compute_subphase] udResolve=4.29ms tblUma=21.70ms nativeRec=33.16ms\n"
-            "calls=0 tbl(scans=67551 bufSrvs=135102) bindless(scans=0 bufSrvs=0) tableOpt(memo=67550 dedup=0 spans=0)\n"
+            "calls=0 upSync=0(0.00MB) defSync=2047(8.02MB) tbl(scans=67551 bufSrvs=135102) bindless(scans=0 bufSrvs=0) tableOpt(memo=67550 dedup=0 spans=0)\n"
         )
         parsed = parse_telemetry_text(raw)
+        self.assertEqual(parsed["uma_buffer_refresh"]["upSync"], "0(0.00MB)")
+        self.assertEqual(parsed["uma_buffer_refresh"]["defSync"], "2047(8.02MB)")
         self.assertEqual(parsed["uma_buffer_refresh"]["tbl.scans"], 67551)
         self.assertEqual(parsed["uma_buffer_refresh"]["bindless.scans"], 0)
         self.assertEqual(parsed["uma_buffer_refresh"]["tableOpt.memo"], 67550)

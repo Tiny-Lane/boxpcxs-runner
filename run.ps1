@@ -230,7 +230,7 @@ function Invoke-SingleRun([int]$IterIndex) {
     }
     $meta | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $runDir 'run-metadata.json') -Encoding utf8
 
-    function Invoke-TargetStage([string]$StageName, [string]$ShortName, [string]$Exe, [string[]]$Args, [string]$WorkDir, [switch]$DirectTarget, [switch]$ArchiveFromHost) {
+    function Invoke-TargetStage([string]$StageName, [string]$ShortName, [string]$Exe, [string[]]$TargetArgs, [string]$WorkDir, [switch]$DirectTarget, [switch]$ArchiveFromHost) {
         $stageDir = Join-Path $runDir $StageName
         $env:PC_COMPAT_TELEMETRY_FILE = Join-Path $stageDir 'telemetry.txt'
         $hookLog = Join-Path $stageDir 'hook.txt'
@@ -243,7 +243,7 @@ function Invoke-SingleRun([int]$IterIndex) {
         $procParams = @{
             Name                  = $ShortName
             FilePath              = $Exe
-            ArgumentList          = $Args
+            ArgumentList          = $TargetArgs
             WorkingDirectory      = $WorkDir
             OutputDirectory       = $stageDir
             SampleMs              = $effSampleMs
@@ -292,14 +292,14 @@ function Invoke-SingleRun([int]$IterIndex) {
                 $valArgs += @('--streaming-hook', '--streaming-hook-pattern', [string]$cfg.validation.streaming_hook_pattern)
             }
         }
-        & python @valArgs
+        & python @valArgs | ForEach-Object { Write-Host $_ }
         return $LASTEXITCODE
     }
 
     Write-Host "RESULT_DIR=$runDir"
     $pcExit = 0
     if (!$SkipPc -and $pcExe -and (Test-Path -LiteralPath $pcExe)) {
-        $pcExit = Invoke-TargetStage -StageName 'pc' -ShortName 'pc' -Exe $pcExe -Args @([string]$effFrames, [string]$effDispatches) -WorkDir (Join-Path $runDir 'pc') -DirectTarget
+        $pcExit = Invoke-TargetStage -StageName 'pc' -ShortName 'pc' -Exe $pcExe -TargetArgs @([string]$effFrames, [string]$effDispatches) -WorkDir (Join-Path $runDir 'pc') -DirectTarget
     }
 
     $coldExit = 0
@@ -309,11 +309,11 @@ function Invoke-SingleRun([int]$IterIndex) {
     $cmpExit = 0
     if (!$SkipHost) {
         $guestArgs = @('play-exe', ('"' + $guestExe + '"'))
-        $coldExit = Invoke-TargetStage -StageName 'xbox-cold' -ShortName 'cold' -Exe $hostExe -Args $guestArgs -WorkDir (Join-Path $runDir 'xbox-cold') -ArchiveFromHost
+        $coldExit = Invoke-TargetStage -StageName 'xbox-cold' -ShortName 'cold' -Exe $hostExe -TargetArgs $guestArgs -WorkDir (Join-Path $runDir 'xbox-cold') -ArchiveFromHost
         $preRes = Invoke-PsoPrewarmPipeline -HostExe $hostExe -PackPath $packPath -CacheDir $cacheDir -RunDir $runDir -ComputeShaderPath $computeShaderPath -SampleMs $effSampleMs -TimeoutSeconds $effTimeout
         $warmPreExit = $preRes.compute_exit
         $gfxPreExit = $preRes.graphics_exit
-        $hotExit = Invoke-TargetStage -StageName 'xbox-warm' -ShortName 'warm' -Exe $hostExe -Args $guestArgs -WorkDir (Join-Path $runDir 'xbox-warm') -ArchiveFromHost
+        $hotExit = Invoke-TargetStage -StageName 'xbox-warm' -ShortName 'warm' -Exe $hostExe -TargetArgs $guestArgs -WorkDir (Join-Path $runDir 'xbox-warm') -ArchiveFromHost
 
         $hashPaths = @($copiedRuntime) + @($hookDll, $guestExe, $pcExe, $packPath, $effTranscoder)
         [void](Write-BinaryHashManifest -Paths $hashPaths -OutDir $runDir)
