@@ -15,7 +15,7 @@ GDKX 261000 VS/PS/CS 转译 3/3，DXIL validation failure 0，PCSH 13876 bytes�
 | pattern bad / 1024 |0|0|0|
 | non-sky pixels |147091|147091|147091|
 
-RGB 518400 像素：PC 对 cold/warm 均 518398 完全相同，2 个不同，1 个最大通道误差大于 10，峰值 56，MAE 0.0000675154/255；cold/warm 完全一致。不同像素的原因未确认，不定性为渲染缺陷。帧 0 尽管预热仍高达 190 ms，且稳态 recording 平均约原生 8.8 倍。需要阶段计时确定是何处，不能由此证明特定函数的耗时或推广到原游戏。
+RGB 518400 像素：PC 对 cold/warm 均 518398 完全相同，2 个不同，1 个最大通道误差大于 10，峰值 56，MAE 0.0000675154/255；cold/warm 完全一致。不同像素的原因未确认，不定性为渲染缺陷。帧 0 尽管预热仍高达 190 ms，且稳态 recording 平均约原生 8.8 倍。需要阶段计时确定是何处，不能由此证明特定函数的耗时或直接推广到大型复杂 3D 标题。
 
 ## 独立复现的兼容失败（部署 DLL）
 
@@ -35,7 +35,7 @@ RGB 518400 像素：PC 对 cold/warm 均 518398 完全相同，2 个不同，1 �
 | uma-tiled | 1019 / 1019 | 141265 | 0.224 / 0.218 |
 | uma-tiled + explicit COMMON→UAV | 1019 / 1019 | 141265 | 0.228 / 0.212 |
 
-前四组结果目录依次为 `20261202-112553-140`、`20261202-112557-556`、`20261202-112602-064`、`20261202-112606-566`；显式 transition 为 `20261202-112741-605`。两种 UMA texture 全部 1024 个读回值为 0（只有 5 个期望值本来为零），屏幕同样发生确定性颜色偏差。冷与热输出一致，Compute/Gfx prewarm 成功。普通纹理 + UMA buffer 对照通过。故障范围缩小为 UMA texture 的写入/采样/读回路径，而非仅 64KB_S swizzle；确切丢失环节尚未隔离，不能推断所有 UMA 纹理、CPU/GPU 同步或原游戏光照都有该错误。
+前四组结果目录依次为 `20261202-112553-140`、`20261202-112557-556`、`20261202-112602-064`、`20261202-112606-566`；显式 transition 为 `20261202-112741-605`。两种 UMA texture 全部 1024 个读回值为 0（只有 5 个期望值本来为零），屏幕同样发生确定性颜色偏差。冷与热输出一致，Compute/Gfx prewarm 成功。普通纹理 + UMA buffer 对照通过。故障范围缩小为 UMA texture 的写入/采样/读回路径，而非仅 64KB_S swizzle；确切丢失环节尚未隔离，不能推断所有 UMA 纹理、CPU/GPU 同步或复杂标题光照都有该错误。
 
 新增严格 API 回归模式：`-Mode standard -ApiProbe default-device`（`20261202-112746-066`）冷/热返回 E_INVALIDARG；`standard-list`（`20261202-112748-300`）冷/热退出 0xC0000005；`committed-rt`（`20261202-112750-365`）冷/热 Close 0x887A0004。正常模式通过。所有记录目录仅在本地，不包含在 Git 仓库。
 
@@ -100,7 +100,7 @@ Standard 2200帧/32 dispatch `20261202-122744-345`，全部阶段通过；warm t
 
 ## 2026-12-02 独立测试层迁移、三项 API 探针与前台纯 UMA 纹理渲染验收
 
-本仓库已将运行监控、图像比对与报告生成剥离至独立运行/测试引擎 [Tiny-Lane/boxpcxs-runner](https://github.com/Tiny-Lane/boxpcxs-runner)，并将 Demo 专属的运行适配、Title Hooks 与 `runner-manifest.json` 独立至 [Tiny-Lane/xbox-voxel-demo-runner](https://github.com/Tiny-Lane/xbox-voxel-demo-runner)；清理重复的 `compare.py` 与 `runner/`，拆出 `workload.h`，并新增纯 UMA 纹理模式（`uma-tex-linear` / `uma-tex-tiled`）、结构化 `result.json` 输出与前台 `-Present`（`PresentX` + UMA color RT）支持。
+`xbox-voxel-demo` 已将运行监控、图像比对与报告生成剥离至本独立运行/测试引擎 [Tiny-Lane/boxpcxs-runner](https://github.com/Tiny-Lane/boxpcxs-runner)，并将 Demo 专属的运行适配、Title Hooks 与 `runner-manifest.json` 独立至 [Tiny-Lane/xbox-voxel-demo-runner](https://github.com/Tiny-Lane/xbox-voxel-demo-runner)；清理重复的 `compare.py` 与 `runner/`，拆出 `workload.h`，并新增纯 UMA 纹理模式（`uma-tex-linear` / `uma-tex-tiled`）、结构化 `result.json` 输出与前台 `-Present`（`PresentX` + UMA color RT）支持。
 
 在 BoxPCXS 合并 `4ceb4df`（`DEMO-PERF-01` 普通 SRV 负缓存 + XMem 私有 64 KiB WriteWatch）、`292ce6e`（Compute Dispatch UAV 屏障合并）、`bfe553b`（`DEMO-DEVICE-01`）、`11be663`（`DEMO-CLEAR-01`）、`1457ecb`（`DEMO-LIST-01`）以及 Lazy 描述符状态/表扫描 `ListRefreshMemo` 收尾后，最新复测结果如下：
 
@@ -116,4 +116,4 @@ Standard 2200帧/32 dispatch `20261202-122744-345`，全部阶段通过；warm t
 
 ## 下一阶段测试建议（非已确认缺陷）
 
-保持同源、可切换工作负载：先为现有每帧录制路径增加分段 CPU 时间、首帧懒 PSO 等待与 descriptor 绑定阶段计时；再加入 chunk 多 draw、大型动态描述符池、流式资源、跨队列 compute、subresource/alias、HDR、多 RT、真实图形呈现。每种增量需先确保 Windows 与 guest 的读回及视觉输出一致，再比较开销。现有 4 descriptor / 1 indirect draw 每帧不足以复现原游戏 OOM 或光照异常。
+保持同源、可切换工作负载：先为现有每帧录制路径增加分段 CPU 时间、首帧懒 PSO 等待与 descriptor 绑定阶段计时；再加入 chunk 多 draw、大型动态描述符池、流式资源、跨队列 compute、subresource/alias、HDR、多 RT、真实图形呈现。每种增量需先确保 Windows 与 guest 的读回及视觉输出一致，再比较开销。早期 4 descriptor / 1 indirect draw 每帧不足以覆盖大型 3D 标题的内存压力或复杂光照路径（后续已扩展至 `indirect-batch`、`hdr-alias`、`descriptor-churn` 与 `heavy-stress` 工作负载）。

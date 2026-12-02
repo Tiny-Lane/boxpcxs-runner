@@ -58,3 +58,10 @@ pwsh -NoProfile -File run.ps1 -Manifest path/to/runner-manifest.json -Action pre
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) -- multi-repo boundaries, manifest contract, verification rules, and target onboarding
 - [docs/VOXEL_DEMO_HISTORY.md](docs/VOXEL_DEMO_HISTORY.md) -- archived baseline progression for `xbox-voxel-demo`
+
+## Companion Repositories
+
+- [Tiny-Lane/boxpcxs](https://github.com/Tiny-Lane/boxpcxs) -- generic C++20 Xbox Series X|S (Scarlett / GDKX) to Windows x64 runtime compatibility layer
+- [Tiny-Lane/xbox-voxel-demo](https://github.com/Tiny-Lane/xbox-voxel-demo) -- pure Windows/Xbox Scarlett deterministic 3D voxel workload and stress benchmark
+- [Tiny-Lane/xbox-voxel-demo-runner](https://github.com/Tiny-Lane/xbox-voxel-demo-runner) -- declarative `runner-manifest.json` and cooperative `BoxPcXsTitleHooksV1` adapter for `xbox-voxel-demo`
+- [Tiny-Lane/vicebox](https://github.com/Tiny-Lane/vicebox) -- mapped-title adapter (`BoxPcXsTitleHooksV1`), WPF launcher GUI, and isolated GPL-3.0 offline `PCSHPK01` shader transcoder

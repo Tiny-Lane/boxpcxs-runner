@@ -17,7 +17,7 @@ Title Adapter Repo (manifest + title hooks + scenarios/caches)
 | `boxpcxs` | Pure runtime compatibility layer (`d3d12_xs`, `xmem`, `xg_xs`, `xcrdapi`, `xgameruntime`, `gameinput`, audio, FSR shim, `boxpcxs-host.exe`) and internal unit/integration tests. Zero runner or title dependencies. |
 | `boxpcxs-runner` | Generic CLI/scripts/tools (`run.ps1`, `mapped/launch_mapped.ps1`, `diag/launch_diag.exe`, `passive/`, `pipeline/precompile_shaders/`, `runner/`, `validators/`, `reports/`, `schemas/`). Zero title RVAs, assets, or hardcoded title env names. |
 | Game / Benchmark Repo (e.g. `xbox-voxel-demo`) | Pure game/workload source code, shaders, asset generation, and optional structured `result.json` output. |
-| Title Adapter Repo (e.g. `xbox-voxel-demo-runner` or private title adapters) | Declarative `runner-manifest.json`, optional `BoxPcXsTitleHooksV1` DLL, title-specific INI/scenario schedules, optional GUI launcher invoking `boxpcxs-runner`, and local gitignored caches/results. |
+| Title Adapter Repo (e.g. `xbox-voxel-demo-runner`, `vicebox`) | Declarative `runner-manifest.json`, optional `BoxPcXsTitleHooksV1` DLL, title-specific INI/scenario schedules, optional GUI launcher invoking `boxpcxs-runner`, and local gitignored caches/results. |
 
 ## Target Kinds (`schemas/manifest.v1.json`)
 
