@@ -58,18 +58,16 @@ PROCESS_MEMORY_TIMELINE = "process_memory_timeline.jsonl"
 
 _RE_SECTION = re.compile(r"^\[pc_compat\]\[([a-zA-Z0-9_-]+)\]\s+(.*)$")
 _RE_COUNT_MS = re.compile(r"^(\d+)\(([0-9.]+)ms\)$")
+_RE_COUNT_MB = re.compile(r"^(\d+)\(([0-9.]+)MB\)$", re.IGNORECASE)
 _RE_FENCE_MS = re.compile(r"^(\d+)/(\d+)\(([0-9.]+)ms\)$")
 _RE_MS = re.compile(r"^([0-9.]+)ms$")
 _RE_MB = re.compile(r"^([0-9.]+)MB$", re.IGNORECASE)
 _RE_PAIR_MB = re.compile(r"^([0-9.]+)(?:MB)?/([0-9.]+)MB$", re.IGNORECASE)
 _RE_INT = re.compile(r"^-?\d+$")
 _RE_FLOAT = re.compile(r"^-?\d+\.\d+$")
-_RE_SCALAR_GROUP = re.compile(
-    r"(?<!\S)([A-Za-z0-9_]+)=(-?\d+(?:\.\d+)?)\(([^()]*=[^()]*)\)(?!\S)"
-)
-_RE_KV_GROUP = re.compile(
-    r"(?<!\S)([A-Za-z0-9_]+)\(([^()]*=[^()]*)\)(?!\S)"
-)
+_RE_GROUP_TOKEN = re.compile(r"^([A-Za-z0-9_]+)\((.*)\)$")
+_RE_SCALAR_PAREN_VAL = re.compile(r"^(-?\d+(?:\.\d+)?)\((.*)\)$")
+_RE_SCALAR_BRACKET_VAL = re.compile(r"^(-?\d+(?:\.\d+)?)\[(.*)\]$")
 
 _EXEC_LISTS_SUBPHASE_SPECS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     ("execPrep", ("execPrep", "prep", "exec_prep")),
@@ -166,6 +164,10 @@ def _parse_kv_value(out: Dict[str, Any], k: str, v: str) -> None:
     if m_cm:
         out[k] = {"count": int(m_cm.group(1)), "ms": float(m_cm.group(2))}
         return
+    m_cmb = _RE_COUNT_MB.match(v)
+    if m_cmb:
+        out[k] = {"count": int(m_cmb.group(1)), "mb": float(m_cmb.group(2))}
+        return
     m_ms = _RE_MS.match(v)
     if m_ms:
         out[k + "_ms"] = float(m_ms.group(1))
@@ -197,24 +199,80 @@ def _parse_flat_kv_tokens(rest: str) -> Dict[str, Any]:
     return out
 
 
+def _split_top_level_tokens(rest: str) -> List[str]:
+    """Split whitespace-delimited tokens without breaking nested (...) or [...] groups."""
+    tokens: List[str] = []
+    buf: List[str] = []
+    paren_depth = 0
+    bracket_depth = 0
+    for ch in rest:
+        if ch == "(":
+            paren_depth += 1
+            buf.append(ch)
+        elif ch == ")":
+            if paren_depth > 0:
+                paren_depth -= 1
+            buf.append(ch)
+        elif ch == "[":
+            bracket_depth += 1
+            buf.append(ch)
+        elif ch == "]":
+            if bracket_depth > 0:
+                bracket_depth -= 1
+            buf.append(ch)
+        elif ch.isspace() and paren_depth == 0 and bracket_depth == 0:
+            if buf:
+                tokens.append("".join(buf))
+                buf.clear()
+        else:
+            buf.append(ch)
+    if buf:
+        tokens.append("".join(buf))
+    return tokens
+
+
+def _find_top_level_eq(tok: str) -> int:
+    paren_depth = 0
+    bracket_depth = 0
+    for i, ch in enumerate(tok):
+        if ch == "(":
+            paren_depth += 1
+        elif ch == ")" and paren_depth > 0:
+            paren_depth -= 1
+        elif ch == "[":
+            bracket_depth += 1
+        elif ch == "]" and bracket_depth > 0:
+            bracket_depth -= 1
+        elif ch == "=" and paren_depth == 0 and bracket_depth == 0:
+            return i
+    return -1
+
+
 def _parse_kv_tokens(rest: str) -> Dict[str, Any]:
-    """Parse flat k=v tokens plus parenthesized sub-groups like clampBatch(...) or exec=5(a=1 b=2)."""
-    groups: Dict[str, Any] = {}
-
-    def _consume_scalar_group(m: re.Match[str]) -> str:
-        key, raw_num, inner = m.group(1), m.group(2), m.group(3)
-        groups[key] = int(raw_num) if _RE_INT.match(raw_num) else float(raw_num)
-        groups[f"{key}_detail"] = _parse_flat_kv_tokens(inner)
-        return " "
-
-    def _consume_kv_group(m: re.Match[str]) -> str:
-        groups[m.group(1)] = _parse_flat_kv_tokens(m.group(2))
-        return " "
-
-    cleaned = _RE_SCALAR_GROUP.sub(_consume_scalar_group, rest)
-    cleaned = _RE_KV_GROUP.sub(_consume_kv_group, cleaned)
-    out = _parse_flat_kv_tokens(cleaned)
-    out.update(groups)
+    """Parse flat k=v tokens plus nested (...) and [...] sub-groups."""
+    out: Dict[str, Any] = {}
+    for tok in _split_top_level_tokens(rest):
+        eq_idx = _find_top_level_eq(tok)
+        if eq_idx < 0:
+            m_grp = _RE_GROUP_TOKEN.match(tok)
+            if m_grp and "=" in m_grp.group(2):
+                out[m_grp.group(1)] = _parse_kv_tokens(m_grp.group(2))
+            continue
+        k = tok[:eq_idx]
+        v = tok[eq_idx + 1 :].rstrip(",;")
+        m_sp = _RE_SCALAR_PAREN_VAL.match(v)
+        if m_sp and "=" in m_sp.group(2):
+            raw_num, inner = m_sp.group(1), m_sp.group(2)
+            out[k] = int(raw_num) if _RE_INT.match(raw_num) else float(raw_num)
+            out[f"{k}_detail"] = _parse_kv_tokens(inner)
+            continue
+        m_sb = _RE_SCALAR_BRACKET_VAL.match(v)
+        if m_sb and "=" in m_sb.group(2):
+            raw_num, inner = m_sb.group(1), m_sb.group(2)
+            out[k] = int(raw_num) if _RE_INT.match(raw_num) else float(raw_num)
+            out[f"{k}_detail"] = _parse_kv_tokens(inner)
+            continue
+        _parse_kv_value(out, k, v)
     return out
 
 
@@ -222,12 +280,16 @@ def parse_telemetry_text(text: str) -> Dict[str, Any]:
     """Parse in-process telemetry.txt content into structured sections."""
     sections: Dict[str, Any] = {}
     vram_samples: List[Dict[str, Any]] = []
+    descriptor_pool_heaps: List[Dict[str, Any]] = []
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line:
             continue
         m = _RE_SECTION.match(line)
         if not m:
+            # Legacy boxpcxs builds emitted uma_buffer_refresh without a [pc_compat] tag.
+            if line.startswith("calls=") and "tbl(" in line:
+                sections["uma_buffer_refresh"] = _parse_kv_tokens(line)
             continue
         sec_name, rest = m.group(1), m.group(2)
         parsed = _parse_kv_tokens(rest)
@@ -239,10 +301,19 @@ def parse_telemetry_text(text: str) -> Dict[str, Any]:
             if vram_samples:
                 vram_samples.append(parsed)
             sections["vram_snapshot"] = parsed
+        elif sec_name == "descriptor_pool_telemetry":
+            descriptor_pool_heaps.append(parsed)
+            prev = sections.get("descriptor_pool_telemetry")
+            prev_cap = int(prev.get("capacity", -1)) if isinstance(prev, dict) else -1
+            cur_cap = int(parsed.get("capacity", 0)) if isinstance(parsed.get("capacity"), int) else 0
+            if prev is None or cur_cap >= prev_cap:
+                sections["descriptor_pool_telemetry"] = parsed
         else:
             sections[sec_name] = parsed
     if vram_samples:
         sections["vram_samples"] = vram_samples
+    if descriptor_pool_heaps:
+        sections["descriptor_pool_heaps"] = descriptor_pool_heaps
     return sections
 
 
@@ -1077,6 +1148,10 @@ def _extract_descriptor_pool_stats(
 
     pool_d = pool_sec if isinstance(pool_sec, dict) else {}
     mirror_d = mirror_sec if isinstance(mirror_sec, dict) else {}
+    heaps_raw = telemetry.get("descriptor_pool_heaps")
+    if not isinstance(heaps_raw, list) and fallback_text:
+        fb = parse_telemetry_text(fallback_text)
+        heaps_raw = fb.get("descriptor_pool_heaps")
 
     out: Dict[str, Any] = {
         "available": bool(pool_d or mirror_d),
@@ -1089,6 +1164,8 @@ def _extract_descriptor_pool_stats(
         out["cpu_mirror_telemetry"] = dict(mirror_d)
     if pool_d:
         out["descriptor_pool_telemetry"] = dict(pool_d)
+    if isinstance(heaps_raw, list) and heaps_raw:
+        out["descriptor_pool_heaps"] = [dict(h) for h in heaps_raw if isinstance(h, dict)]
     return out
 
 
@@ -1220,6 +1297,24 @@ def _extract_phase_breakdown(telemetry: Dict[str, Any], frames_3d: int) -> Dict[
         "nativeClose": _entry_ms(pp, "nativeClose_ms"),
         "compute": _entry_ms(pp, "compute_ms", "computeDispatches"),
     }
+    comp_cnt = breakdown["compute"].get("count") or 0
+    comp_ms = float(breakdown["compute"].get("total_ms") or 0.0)
+    breakdown["compute_us_per_dispatch"] = (
+        round(comp_ms * 1000.0 / float(comp_cnt), 2) if comp_cnt > 0 else None
+    )
+    cs_sub = telemetry.get("compute_subphase")
+    if isinstance(cs_sub, dict) and cs_sub:
+        sub_out: Dict[str, Any] = {}
+        for k, v in cs_sub.items():
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                clean_k = k[:-3] if k.endswith("_ms") else k
+                sub_out[clean_k] = {
+                    "total_ms": round(float(v), 2),
+                    "ms_per_3d_frame": round(float(v) / denom, 2) if denom > 0 else None,
+                    "us_per_dispatch": round(float(v) * 1000.0 / float(comp_cnt), 2) if comp_cnt > 0 else None,
+                }
+        if sub_out:
+            breakdown["compute_subphase"] = sub_out
     for sub_key in _EXEC_LISTS_SUBPHASES:
         found = _find_exec_subphase_raw(telemetry, sub_key)
         if found is not None:
@@ -1554,6 +1649,15 @@ def analyze_verify_dir(
     uma_material_stats = _extract_uma_material_stats(telemetry)
     translated_stats = _extract_translated_stats(telemetry, fallback_text=report_text)
     descriptor_pool_stats = _extract_descriptor_pool_stats(telemetry, fallback_text=report_text)
+    uma_buffer_refresh = telemetry.get("uma_buffer_refresh") if isinstance(telemetry.get("uma_buffer_refresh"), dict) else {}
+    raw_descriptor_work = telemetry.get("raw_descriptor_work") if isinstance(telemetry.get("raw_descriptor_work"), dict) else {}
+    arena_refresh_telemetry = telemetry.get("arena_refresh_telemetry") if isinstance(telemetry.get("arena_refresh_telemetry"), dict) else {}
+    recording_workload = telemetry.get("recording_workload") if isinstance(telemetry.get("recording_workload"), dict) else {}
+    pso_prewarm = {
+        k: telemetry[k]
+        for k in ("compute_prewarm", "graphics_prewarm", "pso_pipeline_telemetry")
+        if isinstance(telemetry.get(k), dict) and telemetry[k]
+    }
     fsr_xbox_stats = _extract_fsr_xbox_stats(
         telemetry,
         [telemetry_text, report_text, runtime_text, launcher_log_text],
@@ -1652,6 +1756,11 @@ def analyze_verify_dir(
         "scene3d_counters": scene3d_counters,
         "unmatched_breakdown": unmatched_breakdown,
         "uma_material_stats": uma_material_stats,
+        "uma_buffer_refresh": uma_buffer_refresh,
+        "raw_descriptor_work": raw_descriptor_work,
+        "arena_refresh_telemetry": arena_refresh_telemetry,
+        "recording_workload": recording_workload,
+        "pso_prewarm": pso_prewarm,
         "translated_stats": translated_stats,
         "descriptor_pool_stats": descriptor_pool_stats,
         "fsr_xbox_stats": fsr_xbox_stats,
@@ -1694,6 +1803,12 @@ def format_console_report(report: Dict[str, Any]) -> str:
     uma_mat = report.get("uma_material_stats", {})
     tr_stats = report.get("translated_stats", {})
     desc_pool_stats = report.get("descriptor_pool_stats", {})
+    uma_buf_ref = report.get("uma_buffer_refresh", {})
+    raw_desc_work = report.get("raw_descriptor_work", {})
+    arena_ref = report.get("arena_refresh_telemetry", {})
+    rec_work = report.get("recording_workload", {})
+    pso_prewarm = report.get("pso_prewarm", {})
+    proc_mem = report.get("process_memory", {})
     fsr_stats = report.get("fsr_xbox_stats", {})
     vram = report.get("vram_peak", {})
     vram_m = report.get("vram_metrics", {})
@@ -1774,15 +1889,27 @@ def format_console_report(report: Dict[str, Any]) -> str:
         "cbvStage",
         "flush",
         "nativeClose",
+        "compute",
     ]
     for k in key_order:
         ev = pp.get(k, {})
         cnt = ev.get("count")
         tot = ev.get("total_ms")
         per = ev.get("ms_per_3d_frame")
+        if k == "compute" and not cnt and not tot:
+            continue
         lines.append(
             f"  {k:<18} {_fmt_num(cnt):>12} {_fmt_num(tot):>13} {_fmt_num(per):>15}"
         )
+    cs_us = pp.get("compute_us_per_dispatch")
+    cs_sub = pp.get("compute_subphase")
+    if isinstance(cs_sub, dict) and cs_sub:
+        sub_parts = [f"{sk}={_fmt_num(sv.get('total_ms'), 'ms')}" for sk, sv in cs_sub.items() if isinstance(sv, dict)]
+        if cs_us is not None:
+            sub_parts.insert(0, f"us/disp={_fmt_num(cs_us)}")
+        lines.append("  CS_SUBPH : " + " | ".join(sub_parts[:5]))
+        if len(sub_parts) > 5:
+            lines.append("             " + " | ".join(sub_parts[5:]))
 
     if isinstance(exec_bd, dict) and exec_bd.get("available"):
         avg_ka = exec_bd.get("avgKeepAlivePerExec")
@@ -1843,15 +1970,20 @@ def format_console_report(report: Dict[str, Any]) -> str:
         gpu_avg = fs_3d_wait.get("gpu_frame_avg_ms")
         gpu_max = fs_3d_wait.get("gpu_frame_max_ms")
         gpu_copy = fs_3d_wait.get("gpu_copy_avg_ms")
+        gpu_active = fs_3d_wait.get("gpu_active_avg_ms")
+        gpu_busy = fs_3d_wait.get("gpu_busy_pct")
         non_3d_gap = fs_3d_wait.get("non_3d_gap_ms")
         non_3d_frames = fs_3d_wait.get("non_3d_gap_frames")
-        if any(v is not None for v in (gpu_avg, gpu_max, gpu_copy, non_3d_gap)):
-            lines.append(
+        if any(v is not None for v in (gpu_avg, gpu_max, gpu_copy, gpu_active, gpu_busy, non_3d_gap)):
+            gpu_line = (
                 f"  GPU/WAIT : gpuAvgMs={_fmt_num(gpu_avg)} | "
                 f"gpuMaxMs={_fmt_num(gpu_max)} | "
                 f"gpuCopyAvgMs={_fmt_num(gpu_copy)} | "
                 f"non3dGapMs={_fmt_num(non_3d_gap)} (frames={_fmt_num(non_3d_frames)})"
             )
+            if gpu_active is not None or gpu_busy is not None:
+                gpu_line += f" | gpuActiveMs={_fmt_num(gpu_active)} | gpuBusy={_fmt_num(gpu_busy, '%', 1)}"
+            lines.append(gpu_line)
     if isinstance(unm_bd, dict) and unm_bd.get("available"):
         unm_parts = [
             f"{canon}={_fmt_num(unm_bd.get(canon))}"
@@ -1877,6 +2009,55 @@ def format_console_report(report: Dict[str, Any]) -> str:
             lines.append("  UMA/MAT  : " + " | ".join(uma_parts[:4]))
             if len(uma_parts) > 4:
                 lines.append("             " + " | ".join(uma_parts[4:]))
+    if isinstance(uma_buf_ref, dict) and uma_buf_ref:
+        skip_d = uma_buf_ref.get("skip") if isinstance(uma_buf_ref.get("skip"), dict) else {}
+        topt_d = uma_buf_ref.get("tableOpt") if isinstance(uma_buf_ref.get("tableOpt"), dict) else {}
+        tbl_d = uma_buf_ref.get("tbl") if isinstance(uma_buf_ref.get("tbl"), dict) else {}
+        def_sync = uma_buf_ref.get("defSync")
+        def_str = (
+            f"{_fmt_num(def_sync.get('count'))}({_fmt_num(def_sync.get('mb'), 'MB')})"
+            if isinstance(def_sync, dict)
+            else _fmt_num(def_sync)
+        )
+        lines.append(
+            f"  UMA_BUF  : calls={_fmt_num(uma_buf_ref.get('calls'))} | defSync={def_str} | "
+            f"hash={_fmt_num(skip_d.get('hash'))} | roClean={_fmt_num(skip_d.get('roClean'))} | "
+            f"tblScans={_fmt_num(tbl_d.get('scans'))} | tblMemo={_fmt_num(topt_d.get('memo'))}"
+        )
+    if isinstance(arena_ref, dict) and arena_ref:
+        j_d = arena_ref.get("journal") if isinstance(arena_ref.get("journal"), dict) else {}
+        sj_d = arena_ref.get("submitJournal") if isinstance(arena_ref.get("submitJournal"), dict) else {}
+        us_d = arena_ref.get("us") if isinstance(arena_ref.get("us"), dict) else {}
+        lines.append(
+            f"  ARENA_REF: init4k={_fmt_num(arena_ref.get('initialRead4k'))} | "
+            f"exist4k={_fmt_num(arena_ref.get('existingRead4k'))} | "
+            f"journal={_fmt_num(j_d.get('ok'))}/{_fmt_num(j_d.get('fail'))} | "
+            f"subJ={_fmt_num(sj_d.get('ok'))}/{_fmt_num(sj_d.get('fail'))} | "
+            f"readUs={_fmt_num(us_d.get('read'))} | syncUs={_fmt_num(us_d.get('sync'))}"
+        )
+    if isinstance(raw_desc_work, dict) and raw_desc_work:
+        lines.append(
+            f"  RAW_DESC : srvStaged={_fmt_num(raw_desc_work.get('srvStaged'))} | "
+            f"matHistHit={_fmt_num(raw_desc_work.get('matHistoryHit'))} | "
+            f"matDecode={_fmt_num(raw_desc_work.get('matDecode'))} | "
+            f"matVisit={_fmt_num(raw_desc_work.get('matVisit'))}"
+        )
+    if isinstance(pso_prewarm, dict) and pso_prewarm:
+        cp = pso_prewarm.get("compute_prewarm", {})
+        gp = pso_prewarm.get("graphics_prewarm", {})
+        pw_parts: List[str] = []
+        if isinstance(cp, dict) and cp:
+            pw_parts.append(f"cs={_fmt_num(cp.get('ready'))}/{_fmt_num(cp.get('queued'))}(fail={_fmt_num(cp.get('failed'))})")
+        if isinstance(gp, dict) and gp:
+            pw_parts.append(
+                f"gfx={_fmt_num(gp.get('ready'))}/{_fmt_num(gp.get('queued'))}"
+                f"(stale={_fmt_num(gp.get('stale'))},fail={_fmt_num(gp.get('failed'))})"
+            )
+        if isinstance(rec_work, dict) and rec_work:
+            pw_parts.append(f"csRec={_fmt_num(rec_work.get('nativeCsTotal'))}")
+            pw_parts.append(f"gfxRec={_fmt_num(rec_work.get('nativeGfxDirect'))}")
+        if pw_parts:
+            lines.append("  PREWARM  : " + " | ".join(pw_parts))
     if isinstance(tr_stats, dict) and tr_stats.get("available"):
         if any(tr_stats.get(k) is not None for k in (_TRANSLATED_PACK_KEYS + _TRANSLATED_INDIRECT_KEYS)):
             lines.append(
@@ -2049,6 +2230,12 @@ def format_console_report(report: Dict[str, Any]) -> str:
     )
     if report.get("report_path"):
         lines.append(f"  JSON PATH: {report['report_path']}")
+    if isinstance(proc_mem, dict) and proc_mem.get("samples", 0) > 0:
+        lines.append(
+            f"  PROC_MEM : samples={_fmt_num(proc_mem.get('samples'))} | "
+            f"peakPrivate={_fmt_num(proc_mem.get('peak_private_mb'), 'MB', 1)} | "
+            f"peakWS={_fmt_num(proc_mem.get('peak_working_set_mb'), 'MB', 1)}"
+        )
     lines.append(sep)
     return "\n".join(lines)
 

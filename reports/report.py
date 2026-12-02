@@ -231,8 +231,17 @@ def generate_report(run_dir: Path, baseline_dir: Path | None = None) -> dict[str
                 "phase_profile",
                 "compute_subphase",
                 "uma_buffer_refresh",
+                "raw_descriptor_work",
+                "arena_refresh_telemetry",
+                "descriptor_pool_telemetry",
+                "translated_3d_diag",
+                "recording_workload",
+                "compute_prewarm",
+                "graphics_prewarm",
+                "pso_pipeline_telemetry",
                 "frame_stats_all",
                 "frame_stats_3d",
+                "frame_stats_3d_wait",
                 "vram_snapshot",
             ):
                 if section in r["telemetry"]:

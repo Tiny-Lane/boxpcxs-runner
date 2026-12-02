@@ -231,6 +231,49 @@ class TelemetryReportTests(unittest.TestCase):
             self.assertIn("CPU_MIRR : resOom=10 | poolDrain=11 | resDyn=300 | resDir=20 | resInv=0", rendered)
             self.assertIn("DESC_POOL: capacity=131,072 | used=64,000 | oom=1", rendered)
 
+    def test_nested_groups_multi_heap_and_stage5_metrics(self):
+        sample = (
+            "[pc_compat][phase_profile] closes=100 computeDispatches=1000 compute=500.00ms\n"
+            "[pc_compat][compute_subphase] udResolve=50.00ms tblUma=200.00ms matDirty=100.00ms slotMem=25.00ms\n"
+            "[pc_compat][uma_buffer_refresh] calls=500 defSync=10(12.50MB) "
+            "skip(roClean=999 hash=42) opt(gpuProm=1 pieceDiff=20(30.25MB) lazy=0/0) "
+            "tbl(scans=80 bufSrvs=160) tableOpt(memo=70 dedup=10 spans=5)\n"
+            "[pc_compat][translated_pack_telemetry] csRecorded=1000 "
+            "csSkip(heap=0 ud=2[c=1 tu=1 tr=0 th=0 tl=0] rd=0)\n"
+            "[pc_compat][descriptor_pool_telemetry] heapId=1 capacity=262144 used=100000\n"
+            "[pc_compat][descriptor_pool_telemetry] heapId=2 capacity=2048 used=512\n"
+            "[pc_compat][arena_refresh_telemetry] initialRead4k=100 existingRead4k=50 "
+            "journal(ok=12 fail=3 clean=4) submitJournal(ok=5 fail=1 clean=2) us(read=1000 sync=200)\n"
+            "[pc_compat][raw_descriptor_work] srvStaged=400 matHistoryHit=300 matDecode=120 matVisit=110\n"
+            "[pc_compat][compute_prewarm] queued=50 ready=50 failed=0\n"
+            "[pc_compat][graphics_prewarm] queued=80 ready=79 stale=1 failed=0\n"
+            "[pc_compat][frame_stats_3d_wait] frames_3d=10 gpu_frame_avg_ms=12.50 gpu_active_avg_ms=8.25 gpu_busy_pct=66.0\n"
+        )
+        parsed = parse_telemetry_text(sample)
+        self.assertEqual(parsed["uma_buffer_refresh"]["defSync"], {"count": 10, "mb": 12.5})
+        self.assertEqual(parsed["uma_buffer_refresh"]["opt"]["pieceDiff"], {"count": 20, "mb": 30.25})
+        self.assertEqual(parsed["uma_buffer_refresh"]["opt"]["gpuProm"], 1)
+        self.assertEqual(parsed["translated_pack_telemetry"]["csSkip"]["ud"], 2)
+        self.assertEqual(parsed["translated_pack_telemetry"]["csSkip"]["ud_detail"]["c"], 1)
+        self.assertEqual(parsed["descriptor_pool_telemetry"]["capacity"], 262144)
+        self.assertEqual(len(parsed["descriptor_pool_heaps"]), 2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vdir = Path(tmp)
+            (vdir / "telemetry.txt").write_text(sample, encoding="utf-8")
+            rep = analyze_verify_dir(vdir, write_report=False)
+            self.assertEqual(rep["phase_profile"]["compute_us_per_dispatch"], 500.0)
+            self.assertEqual(rep["phase_profile"]["compute_subphase"]["tblUma"]["total_ms"], 200.0)
+            self.assertEqual(rep["arena_refresh_telemetry"]["journal"]["ok"], 12)
+            self.assertEqual(rep["pso_prewarm"]["graphics_prewarm"]["stale"], 1)
+            rendered = format_console_report(rep)
+            self.assertIn("CS_SUBPH :", rendered)
+            self.assertIn("UMA_BUF  :", rendered)
+            self.assertIn("ARENA_REF:", rendered)
+            self.assertIn("RAW_DESC :", rendered)
+            self.assertIn("PREWARM  :", rendered)
+            self.assertIn("gpuBusy=66.0%", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

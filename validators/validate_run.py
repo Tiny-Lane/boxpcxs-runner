@@ -36,20 +36,81 @@ def _strip_unmatched_closers(value: str) -> str:
     return cleaned
 
 
+def _split_top_level_tokens(body: str) -> list[str]:
+    tokens: list[str] = []
+    buf: list[str] = []
+    paren_depth = 0
+    bracket_depth = 0
+    for ch in body:
+        if ch == "(":
+            paren_depth += 1
+            buf.append(ch)
+        elif ch == ")":
+            if paren_depth > 0:
+                paren_depth -= 1
+            buf.append(ch)
+        elif ch == "[":
+            bracket_depth += 1
+            buf.append(ch)
+        elif ch == "]":
+            if bracket_depth > 0:
+                bracket_depth -= 1
+            buf.append(ch)
+        elif ch.isspace() and paren_depth == 0 and bracket_depth == 0:
+            if buf:
+                tokens.append("".join(buf))
+                buf.clear()
+        else:
+            buf.append(ch)
+    if buf:
+        tokens.append("".join(buf))
+    return tokens
+
+
+def _find_top_level_eq(tok: str) -> int:
+    paren_depth = 0
+    bracket_depth = 0
+    for idx, ch in enumerate(tok):
+        if ch == "(":
+            paren_depth += 1
+        elif ch == ")" and paren_depth > 0:
+            paren_depth -= 1
+        elif ch == "[":
+            bracket_depth += 1
+        elif ch == "]" and bracket_depth > 0:
+            bracket_depth -= 1
+        elif ch == "=" and paren_depth == 0 and bracket_depth == 0:
+            return idx
+    return -1
+
+
+def _parse_telemetry_group(body: str, prefix: str, out: dict[str, Any]) -> None:
+    for tok in _split_top_level_tokens(body):
+        eq_idx = _find_top_level_eq(tok)
+        if eq_idx < 0:
+            m_grp = re.fullmatch(r"([A-Za-z_]\w*)\((.*)\)", tok)
+            if m_grp and "=" in m_grp.group(2):
+                _parse_telemetry_group(m_grp.group(2), f"{prefix}{m_grp.group(1)}.", out)
+            continue
+        key = tok[:eq_idx]
+        val = _strip_unmatched_closers(tok[eq_idx + 1 :].rstrip(",;"))
+        m_sp = re.fullmatch(r"(-?\d+(?:\.\d+)?)\((.*)\)", val)
+        if m_sp and "=" in m_sp.group(2):
+            out[f"{prefix}{key}"] = parse_scalar(m_sp.group(1))
+            _parse_telemetry_group(m_sp.group(2), f"{prefix}{key}.", out)
+            continue
+        m_sb = re.fullmatch(r"(-?\d+(?:\.\d+)?)\[(.*)\]", val)
+        if m_sb and "=" in m_sb.group(2):
+            out[f"{prefix}{key}"] = parse_scalar(m_sb.group(1))
+            _parse_telemetry_group(m_sb.group(2), f"{prefix}{key}.", out)
+            continue
+        out[f"{prefix}{key}"] = parse_scalar(val)
+
+
 def parse_telemetry_fields(body: str) -> dict[str, Any]:
-    # Preserve named telemetry groups such as tbl(...), bindless(...), tableOpt(...), skip(...).
+    # Preserve nested named telemetry groups such as opt(pieceDiff=...(MB)) and csSkip(ud=0[...]).
     result: dict[str, Any] = {}
-    for group in re.finditer(r"\b([A-Za-z_]\w*)\(([^()]*)\)", body):
-        if group.start() > 0 and body[group.start() - 1] == "=":
-            continue
-        for key, value in parse_kv_fields(group.group(2)).items():
-            cleaned = _strip_unmatched_closers(value) if isinstance(value, str) else value
-            result[f"{group.group(1)}.{key}"] = parse_scalar(str(cleaned))
-    for key, value in parse_kv_fields(body).items():
-        if any(k.endswith("." + key) for k in result):
-            continue
-        cleaned = _strip_unmatched_closers(value) if isinstance(value, str) else value
-        result[key] = parse_scalar(str(cleaned)) if isinstance(cleaned, str) else cleaned
+    _parse_telemetry_group(body, "", result)
     result["_raw"] = body
     return result
 
@@ -243,8 +304,13 @@ def _extract_perf_metrics(report_data: dict[str, Any], stage: str = "xbox-warm")
         "submit_avg_ms": pick(timing.get("submit_avg_ms"), res.get("submit_avg_ms")),
         "compute_avg_ms": pick(timing.get("compute_avg_ms"), phase.get("compute_avg_ms")),
         "graphics_avg_ms": pick(timing.get("graphics_avg_ms"), phase.get("graphics_avg_ms")),
+        "gpu_exec_avg_ms": pick(timing.get("gpu_exec_avg_ms"), phase.get("gpu_exec_avg_ms")),
         "compute_cpu_ms": pp.get("compute"),
+        "udResolve_ms": sub.get("udResolve"),
         "tblUma_ms": sub.get("tblUma"),
+        "matDirty_ms": sub.get("matDirty"),
+        "uavShadow_ms": sub.get("uavShadow"),
+        "slotMem_ms": sub.get("slotMem"),
         "nativeRec_ms": sub.get("nativeRec"),
         "tbl_scans": uma.get("tbl.scans"),
         "tableOpt_memo": uma.get("tableOpt.memo"),
