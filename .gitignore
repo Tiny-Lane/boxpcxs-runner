@@ -1,0 +1,9 @@
+results/
+__pycache__/
+*.pyc
+*.dll
+*.exe
+*.pcshp
+*.bmp
+*.pdb
+*.log

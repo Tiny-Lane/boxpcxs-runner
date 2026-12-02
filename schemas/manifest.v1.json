@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://boxpcxs.local/schemas/manifest.v1.json",
+  "title": "BoxPCXS Test Manifest V1",
+  "type": "object",
+  "required": ["schema_version", "name", "executables"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "name": { "type": "string", "minLength": 1 },
+    "kind": { "type": "string", "enum": ["active_demo", "passive_title"] },
+    "executables": {
+      "type": "object",
+      "required": ["xbox"],
+      "properties": {
+        "pc": { "type": "string" },
+        "xbox": { "type": "string" },
+        "hook_dll": { "type": "string" }
+      }
+    },
+    "build": {
+      "type": "object",
+      "properties": {
+        "command": { "type": "array", "items": { "type": "string" } },
+        "materials_command": { "type": "array", "items": { "type": "string" } },
+        "materials_dir": { "type": "string" }
+      }
+    },
+    "shaders": {
+      "type": "object",
+      "properties": {
+        "pack_dir": { "type": "string" },
+        "pack_name": { "type": "string" },
+        "max_wave": { "type": "integer", "minimum": 1 },
+        "jobs": { "type": "integer", "minimum": 1 },
+        "inputs": { "type": "array", "items": { "type": "string" } },
+        "compute_shader": { "type": "string" }
+      }
+    },
+    "runtime": {
+      "type": "object",
+      "properties": {
+        "required_files": { "type": "array", "items": { "type": "string" } },
+        "default_runtime_bin": { "type": "string" },
+        "default_transcoder": { "type": "string" }
+      }
+    },
+    "defaults": {
+      "type": "object",
+      "properties": {
+        "mode": { "type": "string" },
+        "api_probe": { "type": "string" },
+        "console_profile": { "type": "string", "enum": ["XSS", "XSX", "Auto"] },
+        "frames": { "type": "integer", "minimum": 1 },
+        "dispatches": { "type": "integer", "minimum": 1 },
+        "timeout_seconds": { "type": "integer", "minimum": 1 },
+        "sample_ms": { "type": "integer", "minimum": 50 },
+        "out_root": { "type": "string" },
+        "env": { "type": "object", "additionalProperties": { "type": "string" } }
+      }
+    },
+    "modes": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "api_probes": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "validation": {
+      "type": "object",
+      "properties": {
+        "structured_result_file": { "type": "string" },
+        "require_frame_bmp": { "type": "boolean" },
+        "required_hook_patterns": { "type": "array", "items": { "type": "string" } },
+        "display_hook_pattern": { "type": "string" },
+        "streaming_hook_pattern": { "type": "string" },
+        "expected_checks": { "type": "object" }
+      }
+    }
+  }
+}

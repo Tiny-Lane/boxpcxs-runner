@@ -1,0 +1,286 @@
+"""Structured result, stdout fallback, runtime telemetry parsing, and baseline comparison."""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+KV = re.compile(r"([A-Za-z_][\w]*)=([^\s]+)")
+
+
+def read_text(path: Path) -> str:
+    return path.read_text(encoding="utf-8-sig", errors="replace") if path.is_file() else ""
+
+
+def parse_scalar(raw: str) -> Any:
+    if re.fullmatch(r"-?(?:0|[1-9]\d*)", raw):
+        return int(raw)
+    if re.fullmatch(r"-?\d+\.\d+(?:ms)?", raw):
+        return float(raw.removesuffix("ms"))
+    return raw
+
+
+def parse_kv_fields(line: str) -> dict[str, Any]:
+    return {k: parse_scalar(v) for k, v in KV.findall(line)}
+
+
+def parse_telemetry_fields(body: str) -> dict[str, Any]:
+    # Preserve named telemetry groups such as tbl(...), bindless(...), tableOpt(...), skip(...).
+    result: dict[str, Any] = {}
+    for group in re.finditer(r"\b([A-Za-z_]\w*)\(([^()]*)\)", body):
+        if group.start() > 0 and body[group.start() - 1] == "=":
+            continue
+        for key, value in parse_kv_fields(group.group(2)).items():
+            cleaned = value.rstrip(")]") if isinstance(value, str) else value
+            result[f"{group.group(1)}.{key}"] = parse_scalar(str(cleaned))
+    for key, value in parse_kv_fields(body).items():
+        if any(k.endswith("." + key) for k in result):
+            continue
+        cleaned = value.rstrip(")]") if isinstance(value, str) else value
+        result[key] = parse_scalar(str(cleaned)) if isinstance(cleaned, str) else cleaned
+    result["_raw"] = body
+    return result
+
+
+def parse_telemetry_text(raw: str) -> dict[str, Any]:
+    sections: dict[str, Any] = {}
+    for line in raw.splitlines():
+        m = re.match(r"\[pc_compat\]\[([^\]]+)\]\s*(.*)", line)
+        if m:
+            key, body = m.groups()
+            parsed = parse_telemetry_fields(body)
+            if key in sections:
+                prev = sections[key]
+                sections[key] = (prev if isinstance(prev, list) else [prev]) + [parsed]
+            else:
+                sections[key] = parsed
+        elif line.startswith("calls="):
+            sections["uma_buffer_refresh"] = parse_telemetry_fields(line)
+    return sections
+
+
+def validate_structured_result(
+    result_data: dict[str, Any],
+    expected_frames: int | None = None,
+    require_present: bool = False,
+    stage_dir: Path | None = None,
+) -> tuple[bool, list[str]]:
+    errors: list[str] = []
+    if result_data.get("schema_version") != 1:
+        errors.append(f"Unsupported result schema_version: {result_data.get('schema_version')}")
+    if result_data.get("status") != "completed":
+        errors.append(f"Target reported non-completed status: {result_data.get('status')}")
+    frames = result_data.get("frames")
+    if expected_frames is not None and frames != expected_frames:
+        errors.append(f"Frame count mismatch: expected={expected_frames} actual={frames}")
+    checks = result_data.get("checks")
+    if not isinstance(checks, dict):
+        errors.append("Missing structured checks object")
+    else:
+        for key in ("ray_errors", "reflection_errors", "dynamic_errors", "pattern_errors"):
+            if key not in checks:
+                errors.append(f"Missing required check field: {key}")
+            elif checks[key] != 0:
+                errors.append(f"GPU validation failed: {key}={checks[key]}")
+        non_sky = checks.get("non_sky_pixels")
+        if non_sky is not None and non_sky < 1000:
+            errors.append(f"Rendered image appears blank: non_sky_pixels={non_sky}")
+    if require_present:
+        presents = result_data.get("presents", 0)
+        if not result_data.get("present") or presents < 1:
+            errors.append(f"Foreground present was required but presents={presents}")
+    if stage_dir is not None:
+        artifacts = result_data.get("artifacts") or {}
+        final_frame = artifacts.get("final_frame", "frame.bmp")
+        if final_frame and not (stage_dir / final_frame).is_file():
+            errors.append(f"Missing declared final_frame artifact: {final_frame}")
+    return (len(errors) == 0), errors
+
+
+def validate_stage_outputs(
+    stage_dir: Path,
+    stage_name: str,
+    process_exit_code: int,
+    expected_frames: int | None = None,
+    require_present: bool = False,
+    require_frame_bmp: bool = True,
+    hook_log_path: Path | None = None,
+    required_hook_patterns: list[str] | None = None,
+    display_probe: bool = False,
+    display_hook_pattern: str | None = None,
+    streaming_hook: bool = False,
+    streaming_hook_pattern: str | None = None,
+) -> dict[str, Any]:
+    reasons: list[str] = []
+    if process_exit_code != 0:
+        reasons.append(f"Process exited with code {process_exit_code}")
+
+    if hook_log_path is not None and stage_name in ("xbox-cold", "xbox-warm"):
+        hook_text = read_text(hook_log_path)
+        for pat in required_hook_patterns or []:
+            if not re.search(pat, hook_text):
+                reasons.append(f"Missing hook lifecycle pattern: {pat}")
+        if display_probe and display_hook_pattern and not re.search(display_hook_pattern, hook_text):
+            reasons.append("Display probe hook was not exercised cleanly")
+        if streaming_hook and streaming_hook_pattern and not re.search(streaming_hook_pattern, hook_text):
+            reasons.append("Streaming hook globals were not published")
+
+    result_path = stage_dir / "result.json"
+    result_source = "missing"
+    structured: dict[str, Any] | None = None
+    if result_path.is_file():
+        try:
+            structured = json.loads(read_text(result_path))
+            result_source = "structured_json"
+            ok, errs = validate_structured_result(
+                structured,
+                expected_frames=expected_frames,
+                require_present=require_present,
+                stage_dir=stage_dir if require_frame_bmp else None,
+            )
+            if not ok:
+                reasons.extend(errs)
+        except Exception as exc:
+            reasons.append(f"Malformed result.json: {exc}")
+    else:
+        # Legacy stdout fallback for older target binaries.
+        stdout_text = "\n".join(read_text(p) for p in sorted(stage_dir.glob("*.stdout.txt")))
+        if stdout_text:
+            result_source = "stdout_legacy"
+            if not re.search(r"(?m)^BVH_CHECK ray_errors=0 reflection_errors=0 dynamic_errors=0 total=1024\b", stdout_text):
+                reasons.append("Missing passing BVH_CHECK line in stdout")
+            if not re.search(r"(?m)^PATTERN_CHECK errors=0\b", stdout_text):
+                reasons.append("Missing passing PATTERN_CHECK line in stdout")
+            if expected_frames is not None and not re.search(rf"(?m)^RESULT frames={expected_frames}\b", stdout_text):
+                reasons.append(f"Missing RESULT frames={expected_frames} line in stdout")
+            if require_present and not re.search(r"(?m)^PRESENT_CHECK presents=[1-9]\d*\b", stdout_text):
+                reasons.append("Missing passing PRESENT_CHECK line in stdout")
+        else:
+            reasons.append("Missing both result.json and stdout output")
+
+    if require_frame_bmp and not (stage_dir / "frame.bmp").is_file():
+        reasons.append("Missing frame.bmp")
+
+    verdict = 0 if (process_exit_code == 0 and not reasons) else (process_exit_code if process_exit_code != 0 else 1)
+    return {
+        "verdict": verdict,
+        "passed": verdict == 0,
+        "result_source": result_source,
+        "structured_result": structured,
+        "reasons": reasons,
+    }
+
+
+def _extract_perf_metrics(report_data: dict[str, Any], stage: str = "xbox-warm") -> dict[str, float | int | None]:
+    run = (report_data.get("runs") or {}).get(stage) or {}
+    checks = run.get("checks") or {}
+    res = checks.get("RESULT") or {}
+    phase = checks.get("PHASE") or {}
+    structured = run.get("structured_result") or {}
+    timing = structured.get("timing") or {}
+    tel = run.get("telemetry") or {}
+    pp = tel.get("phase_profile") or {}
+    sub = tel.get("compute_subphase") or {}
+    uma = tel.get("uma_buffer_refresh") or {}
+    mem = run.get("memory") or {}
+    peak_priv = mem.get("peak_private_bytes")
+
+    def pick(a: Any, b: Any) -> Any:
+        return a if a is not None else b
+
+    return {
+        "median_ms": pick(timing.get("median_ms"), res.get("median_ms")),
+        "p95_ms": pick(timing.get("p95_ms"), res.get("p95_ms")),
+        "record_avg_ms": pick(timing.get("record_avg_ms"), res.get("record_avg_ms")),
+        "submit_avg_ms": pick(timing.get("submit_avg_ms"), res.get("submit_avg_ms")),
+        "compute_avg_ms": pick(timing.get("compute_avg_ms"), phase.get("compute_avg_ms")),
+        "graphics_avg_ms": pick(timing.get("graphics_avg_ms"), phase.get("graphics_avg_ms")),
+        "compute_cpu_ms": pp.get("compute"),
+        "tblUma_ms": sub.get("tblUma"),
+        "nativeRec_ms": sub.get("nativeRec"),
+        "tbl_scans": uma.get("tbl.scans"),
+        "tableOpt_memo": uma.get("tableOpt.memo"),
+        "peak_private_mib": round(peak_priv / 1048576.0, 2) if peak_priv is not None else None,
+    }
+
+
+def compare_with_baseline(
+    current: dict[str, Any],
+    baseline: dict[str, Any],
+    stage: str = "xbox-warm",
+) -> dict[str, Any]:
+    cur_sc = current.get("scenario") or {}
+    base_sc = baseline.get("scenario") or {}
+    mismatches: list[str] = []
+    for key in ("mode", "frames", "dispatches", "profile", "present", "console"):
+        if key in cur_sc and key in base_sc and cur_sc[key] != base_sc[key]:
+            mismatches.append(f"{key}: current={cur_sc[key]} vs baseline={base_sc[key]}")
+
+    cur_m = _extract_perf_metrics(current, stage)
+    base_m = _extract_perf_metrics(baseline, stage)
+    deltas: dict[str, Any] = {}
+    for k, cv in cur_m.items():
+        bv = base_m.get(k)
+        if cv is None or bv is None:
+            deltas[k] = {"baseline": bv, "current": cv, "delta": None, "pct": None}
+            continue
+        diff = cv - bv
+        pct = (diff / bv * 100.0) if bv != 0 else None
+        deltas[k] = {
+            "baseline": bv,
+            "current": cv,
+            "delta": round(diff, 4) if isinstance(diff, float) else diff,
+            "pct": round(pct, 2) if pct is not None else None,
+        }
+    return {
+        "stage": stage,
+        "comparable": len(mismatches) == 0,
+        "mismatches": mismatches,
+        "metrics": deltas,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Validate one BoxPCXS stage directory.")
+    parser.add_argument("--stage-dir", required=True)
+    parser.add_argument("--stage-name", required=True)
+    parser.add_argument("--exit-code", type=int, required=True)
+    parser.add_argument("--expected-frames", type=int, default=None)
+    parser.add_argument("--require-present", action="store_true")
+    parser.add_argument("--no-require-frame-bmp", action="store_true")
+    parser.add_argument("--hook-log", default=None)
+    parser.add_argument("--hook-pattern", action="append", default=[])
+    parser.add_argument("--display-probe", action="store_true")
+    parser.add_argument("--display-hook-pattern", default=None)
+    parser.add_argument("--streaming-hook", action="store_true")
+    parser.add_argument("--streaming-hook-pattern", default=None)
+    args = parser.parse_args(argv)
+
+    stage_dir = Path(args.stage_dir)
+    res = validate_stage_outputs(
+        stage_dir=stage_dir,
+        stage_name=args.stage_name,
+        process_exit_code=args.exit_code,
+        expected_frames=args.expected_frames,
+        require_present=args.require_present,
+        require_frame_bmp=not args.no_require_frame_bmp,
+        hook_log_path=Path(args.hook_log) if args.hook_log else None,
+        required_hook_patterns=args.hook_pattern,
+        display_probe=args.display_probe,
+        display_hook_pattern=args.display_hook_pattern,
+        streaming_hook=args.streaming_hook,
+        streaming_hook_pattern=args.streaming_hook_pattern,
+    )
+    (stage_dir / "validation.json").write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
+    (stage_dir / "verdict.txt").write_text(f"{res['verdict']}\n", encoding="ascii")
+    if res["reasons"]:
+        for r in res["reasons"]:
+            print(f"VALIDATION[{args.stage_name}]: {r}")
+    return int(res["verdict"])
+
+
+if __name__ == "__main__":
+    sys.exit(main())
