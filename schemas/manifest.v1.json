@@ -56,6 +56,7 @@
               "require_upscaler_mode": { "type": "string", "enum": ["Auto", "Off", "FSR"] },
               "lock_upscaler_off": { "type": "boolean" },
               "shader_pack": { "type": "string" },
+              "pso_cache_dir": { "type": "string" },
               "pack_abi_check": {
                 "type": "object",
                 "properties": {

@@ -15,7 +15,7 @@ Unified, target-agnostic runner, diagnostic launcher, shader PSO precompiler, an
 ## Manifest Contract (`schemas/manifest.v1.json`)
 
 - **`active_demo`**: declares `executables`, optional `build` & `shaders`, explicit `env_map` (mapping runner options to target environment variables), `modes`, `api_probes`, and `validation` (`expected_checks`, `min_presents`, hook patterns).
-- **`mapped_title`**: declares `mapped` (`game_root`, `layout_glob`, `target_exe`, `archive_extensions`, `extra_entries`, `subst_drive`, `package_id`, `title_hooks_dll`, `config_ini`, `default_shader_pack`, `default_pso_cache_dir`, `presets`) and optional `passive` playtest defaults (`scenario`, `window_title`, `window_class`, `duration_seconds`).
+- **`mapped_title`**: declares `mapped` (`game_root`, `layout_glob`, `target_exe`, `archive_extensions`, `extra_entries`, `subst_drive`, `package_id`, `title_hooks_dll`, `config_ini`, `default_shader_pack`, `default_pso_cache_dir`, `presets`) and optional `passive` playtest defaults (`scenario`, `window_title`, `window_class`, `duration_seconds`). Presets can pair a `shader_pack` with its `pso_cache_dir`.
 - **`passive_title`**: declares custom `passive.launch_script` or `passive.launch_command` alongside optional scenario and telemetry metadata.
 
 ## Profiles

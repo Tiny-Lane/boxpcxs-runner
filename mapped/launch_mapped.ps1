@@ -159,6 +159,7 @@ if ($TimeoutMs -lt 1 -or $TimeoutMs -gt 600000) {
 
 # Resolve optional named preset (e.g., locked benchmark shader pack + ABI check).
 $presetPack = $null
+$presetPsoCacheDir = $null
 $presetEnv = [ordered]@{}
 if (-not [string]::IsNullOrWhiteSpace($Preset)) {
     $presetsObj = Get-OptionalProp $mappedCfg 'presets' $null
@@ -185,6 +186,10 @@ if (-not [string]::IsNullOrWhiteSpace($Preset)) {
         if ($abiCheck -and -not $DryRun) {
             Test-PcshPackHeaderAbi -PackFile $presetPack -AbiCheck $abiCheck
         }
+    }
+    $presetPsoCacheDirRel = Get-OptionalProp $presetCfg 'pso_cache_dir' $null
+    if ($presetPsoCacheDirRel) {
+        $presetPsoCacheDir = Resolve-ManifestPath ([string]$presetPsoCacheDirRel)
     }
     $presetEnvObj = Get-OptionalProp $presetCfg 'env' $null
     if ($presetEnvObj) {
@@ -222,6 +227,9 @@ $configIniRel = Get-OptionalProp $mappedCfg 'config_ini' $null
 $configIniDefault = if ($configIniRel) { Resolve-ManifestPath ([string]$configIniRel) } else { $null }
 $defaultShaderPackRel = Get-OptionalProp $mappedCfg 'default_shader_pack' $null
 $defaultShaderPack = if ($defaultShaderPackRel) { Resolve-ManifestPath ([string]$defaultShaderPackRel) } else { $null }
+$defaultPsoCacheDirRel = Get-OptionalProp $mappedCfg 'default_pso_cache_dir' $null
+$defaultPsoCacheDir = if ($defaultPsoCacheDirRel) { Resolve-ManifestPath ([string]$defaultPsoCacheDirRel) } else { $null }
+$resolvedPsoCacheDir = if ($presetPsoCacheDir) { $presetPsoCacheDir } else { $defaultPsoCacheDir }
 $fallbackShaderPackName = [string](Get-OptionalProp $mappedCfg 'fallback_shader_pack_name' '')
 if (-not $fallbackShaderPackName -and $defaultShaderPack) {
     $fallbackShaderPackName = [System.IO.Path]::GetFileName($defaultShaderPack)
@@ -351,6 +359,7 @@ if ($DryRun) {
         title_hooks_dll   = $titleHooksDefault
         config_ini        = $configIniDefault
         shader_pack       = $resolvedShaderPack
+        pso_cache_dir     = $resolvedPsoCacheDir
         console_profile   = $ConsoleProfile
         upscaler_mode     = $UpscalerMode
         lock_upscaler_off = $LockUpscalerOff.IsPresent
@@ -649,9 +658,10 @@ try {
         Set-ScopedEnv 'PC_COMPAT_D3D12_TRANSLATED_SHADER_PACK' $resolvedShaderPack
         Write-Host "Translated shader pack: $resolvedShaderPack"
     }
-    $defaultPsoDirRel = Get-OptionalProp $mappedCfg 'default_pso_cache_dir' $null
-    if ($defaultPsoDirRel) {
-        Set-ScopedEnvIfUnset 'PC_COMPAT_D3D12_PSO_CACHE_DIR' (Resolve-ManifestPath ([string]$defaultPsoDirRel))
+    if ($presetPsoCacheDir) {
+        Set-ScopedEnv 'PC_COMPAT_D3D12_PSO_CACHE_DIR' $presetPsoCacheDir
+    } elseif ($defaultPsoCacheDir) {
+        Set-ScopedEnvIfUnset 'PC_COMPAT_D3D12_PSO_CACHE_DIR' $defaultPsoCacheDir
     }
     if ($packageId) {
         Set-ScopedEnvIfUnset 'PC_COMPAT_PACKAGE_ID' $packageId

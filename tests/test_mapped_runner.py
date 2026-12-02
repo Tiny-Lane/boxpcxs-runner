@@ -20,6 +20,7 @@ class MappedRunnerTests(unittest.TestCase):
         bin_dir = tmp / "boxpcxs_bin"
         cfg_dir = tmp / "title_runner"
         (cfg_dir / "cache").mkdir(parents=True)
+        (cfg_dir / "cache" / "preset-pso").mkdir(parents=True)
         (cfg_dir / "config").mkdir(parents=True)
         (cfg_dir / "build").mkdir(parents=True)
         game_dir.mkdir(parents=True)
@@ -64,6 +65,7 @@ class MappedRunnerTests(unittest.TestCase):
                         "require_upscaler_mode": "Off",
                         "lock_upscaler_off": True,
                         "shader_pack": "cache/preset.pcshp",
+                        "pso_cache_dir": "cache/preset-pso",
                     }
                 },
             },
@@ -125,6 +127,10 @@ class MappedRunnerTests(unittest.TestCase):
             self.assertTrue(preset_plan["lock_upscaler_off"])
             self.assertTrue(preset_plan["native_host"])
             self.assertEqual(Path(preset_plan["shader_pack"]).resolve(), preset_pack.resolve())
+            self.assertEqual(
+                Path(preset_plan["pso_cache_dir"]).resolve(),
+                (manifest_path.parent / "cache" / "preset-pso").resolve(),
+            )
 
             preset_bad = subprocess.run(
                 [

@@ -107,8 +107,22 @@ if ($Action -eq 'precompile') {
     $packPath = $null
     $outDir = $null
     if ($mappedCfg) {
-        $packPath = Resolve-ManifestPath (Get-OptionalProp $mappedCfg 'default_shader_pack' $null)
-        $outDir = Resolve-ManifestPath (Get-OptionalProp $mappedCfg 'default_pso_cache_dir' $null)
+        $packRel = Get-OptionalProp $mappedCfg 'default_shader_pack' $null
+        $outDirRel = Get-OptionalProp $mappedCfg 'default_pso_cache_dir' $null
+        if (-not [string]::IsNullOrWhiteSpace($Preset)) {
+            $presetsObj = Get-OptionalProp $mappedCfg 'presets' $null
+            $presetCfg = Get-OptionalProp $presetsObj $Preset $null
+            if (-not $presetCfg) {
+                $avail = if ($presetsObj) { @($presetsObj.PSObject.Properties.Name) -join ', ' } else { '<none>' }
+                throw "Unknown preset '$Preset' in manifest '$manifestPath'. Available: $avail"
+            }
+            $presetPackRel = Get-OptionalProp $presetCfg 'shader_pack' $null
+            $presetPsoCacheDirRel = Get-OptionalProp $presetCfg 'pso_cache_dir' $null
+            if ($presetPackRel) { $packRel = $presetPackRel }
+            if ($presetPsoCacheDirRel) { $outDirRel = $presetPsoCacheDirRel }
+        }
+        if ($packRel) { $packPath = Resolve-ManifestPath ([string]$packRel) }
+        if ($outDirRel) { $outDir = Resolve-ManifestPath ([string]$outDirRel) }
     } elseif ($cfg.PSObject.Properties['shaders'] -and $cfg.shaders) {
         $pDir = Resolve-ManifestPath (Get-OptionalProp $cfg.shaders 'pack_dir' $null)
         $pName = Get-OptionalProp $cfg.shaders 'pack_name' $null
