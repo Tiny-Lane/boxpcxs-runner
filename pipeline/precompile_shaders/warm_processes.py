@@ -150,10 +150,32 @@ def run_host_batch(pack, hashes, timeout, jobs, host_exe, graphics_dir=None):
         return results, None
 
 
-def select_graphics_records(directory, start=0, limit=None):
+def resolve_graphics_warm_dir(directory, pack_path=None):
+    root = directory / "warm_graphics_v1"
+    if pack_path is not None:
+        ptr = root / f"{pack_path.name}.active"
+        if ptr.is_file():
+            sub = ptr.read_text(encoding="utf-8", errors="replace").strip().splitlines()
+            if sub:
+                candidate = root / sub[0].strip()
+                if candidate.is_dir():
+                    return candidate
+    if root.is_dir() and not any(root.glob("*.gpr")):
+        pack_dirs = sorted(
+            (p for p in root.glob("pack_*") if p.is_dir()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if pack_dirs:
+            return pack_dirs[0]
+    return root
+
+
+def select_graphics_records(directory, start=0, limit=None, pack_path=None):
     """Select exact content-addressed native state records, not shader pairs."""
+    warm_dir = resolve_graphics_warm_dir(directory, pack_path)
     records = sorted((p.stem, p.stat().st_size)
-                     for p in (directory / "warm_graphics_v1").glob("*.gpr")
+                     for p in warm_dir.glob("*.gpr")
                      if len(p.stem) == 64 and all(c in "0123456789abcdef" for c in p.stem))
     return records[start:] if limit is None else records[start:start + limit]
 
@@ -207,7 +229,7 @@ def main():
     if args.graphics:
         graphics_dir = args.out_dir or Path(os.environ.get(
             "PC_COMPAT_D3D12_PSO_CACHE_DIR") or args.pack.resolve().parent)
-        targets = select_graphics_records(graphics_dir, args.start_index, args.limit)
+        targets = select_graphics_records(graphics_dir, args.start_index, args.limit, args.pack)
     else:
         select = [str(args.exe.resolve()), *common, "--driver-worker", "--list-targets", "--quiet"]
         if args.known_compute:

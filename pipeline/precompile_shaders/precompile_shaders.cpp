@@ -986,8 +986,19 @@ int wmain(int argc, wchar_t** argv)
     const size_t totalFailed = failed.load(std::memory_order_relaxed);
     const size_t totalSkipped = skippedDynamic.load(std::memory_order_relaxed);
 
+    std::filesystem::path warmGfxDir = targetPath.parent_path() / L"warm_graphics_v1";
+    if (const uint64_t packFp = pack.PackFingerprint(); packFp != 0ull) {
+        wchar_t sub[32]{};
+        std::swprintf(sub, std::size(sub), L"pack_%016llx", static_cast<unsigned long long>(packFp));
+        const auto packWarmDir = warmGfxDir / sub;
+        std::error_code dirEc;
+        if (std::filesystem::is_directory(packWarmDir, dirEc)) {
+            warmGfxDir = packWarmDir;
+        }
+    }
+
     const WarmGraphicsAudit warmGfx = opts.driverWorker ? WarmGraphicsAudit{} :
-        InspectWarmGraphicsRecords(pack, targetPath.parent_path() / L"warm_graphics_v1");
+        InspectWarmGraphicsRecords(pack, warmGfxDir);
 
     uint64_t savedBytes = 0ull;
     bool savedToDisk = false;
