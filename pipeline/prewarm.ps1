@@ -61,30 +61,12 @@ function Invoke-PsoPrewarmPipeline {
 
     $gfxManifest = Join-Path $RunDir 'graphics.txt'
     $gfxDir = Join-Path $RunDir 'gfx-prewarm'
-    $warmGfxRoot = Join-Path $CacheDir 'warm_graphics_v1'
-    $warmGfxScanDir = $warmGfxRoot
-    $packLeaf = Split-Path -Leaf $PackPath
-    if ($packLeaf) {
-        $activePtr = Join-Path $warmGfxRoot ($packLeaf + '.active')
-        if (Test-Path -LiteralPath $activePtr -PathType Leaf) {
-            $subdir = (Get-Content -LiteralPath $activePtr -TotalCount 1 -ErrorAction SilentlyContinue).Trim()
-            if ($subdir) {
-                $candidate = Join-Path $warmGfxRoot $subdir
-                if (Test-Path -LiteralPath $candidate -PathType Container) {
-                    $warmGfxScanDir = $candidate
-                }
-            }
-        }
+    $warmProcessesPy = Join-Path $PSScriptRoot 'precompile_shaders/warm_processes.py'
+    $gfxTargets = @(& python $warmProcessesPy --list-graphics-targets --out-dir $CacheDir --pack $PackPath |
+        ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($LASTEXITCODE -ne 0) {
+        throw "Graphics warm target resolution failed with exit code $LASTEXITCODE"
     }
-    if ($warmGfxScanDir -eq $warmGfxRoot -and (Test-Path -LiteralPath $warmGfxRoot -PathType Container)) {
-        $rootGprs = @(Get-ChildItem -LiteralPath $warmGfxRoot -Filter '*.gpr' -File -ErrorAction SilentlyContinue)
-        if ($rootGprs.Count -eq 0) {
-            $latestPackDir = Get-ChildItem -LiteralPath $warmGfxRoot -Directory -Filter 'pack_*' -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
-            if ($latestPackDir) { $warmGfxScanDir = $latestPackDir.FullName }
-        }
-    }
-    $gfxTargets = @(Get-ChildItem -LiteralPath $warmGfxScanDir -Filter '*.gpr' -ErrorAction SilentlyContinue |
-        Select-Object -ExpandProperty BaseName | Sort-Object -Unique)
     $gfxExit = 125
     if ($gfxTargets.Count -gt 0) {
         Set-Content -Encoding ascii -LiteralPath $gfxManifest -Value $gfxTargets

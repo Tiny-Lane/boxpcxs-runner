@@ -22,6 +22,7 @@ param(
     [switch]$NativeHost,
     [string]$BoxPcXsRoot,
     [switch]$Graphics,
+    [string]$GprSourceDir,
     [ValidateRange(0, 2147483647)]
     [int]$StartIndex = 0,
     [int]$Limit = 0,
@@ -166,6 +167,7 @@ if ($Processes -gt 0) {
     if ($Adapter -ge 0) { $workerArgs += @('--adapter', $Adapter.ToString()) }
     if ($Warp) { $workerArgs += '--warp' }
     if ($Graphics) { $workerArgs += '--graphics' }
+    if ($GprSourceDir) { $workerArgs += @('--gpr-source-dir', $GprSourceDir) }
     if ($KnownCompute) { $workerArgs += '--known-compute' }
     if ($StaticOnly) { $workerArgs += '--static-only' }
     if ($NativeHost) {

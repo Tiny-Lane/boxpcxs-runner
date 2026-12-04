@@ -5,9 +5,70 @@ import concurrent.futures
 import os
 import math
 from pathlib import Path
+import struct
 import subprocess
 import tempfile
 import time
+
+_FNV1A64_OFFSET = 14695981039346656037
+_FNV1A64_PRIME = 1099511628211
+_FNV1A64_MASK = (1 << 64) - 1
+_PACK_HEADER_BYTES = 48
+_PACK_INDEX_ENTRY_BYTES = 68
+_PACK_FORMAT_VERSION = 1
+
+
+def _fnv1a64_update(seed, data):
+    h = seed
+    for b in data:
+        h = ((h ^ b) * _FNV1A64_PRIME) & _FNV1A64_MASK
+    return h
+
+
+def compute_pack_fingerprint(pack_path):
+    """Compute the exact PackCache::PackFingerprint() for a PCSHPK01 file."""
+    path = Path(pack_path)
+    if not path.is_file():
+        return None
+    try:
+        total_bytes = path.stat().st_size
+        if total_bytes < _PACK_HEADER_BYTES:
+            return None
+        with path.open("rb") as f:
+            hdr_bytes = f.read(_PACK_HEADER_BYTES)
+            if len(hdr_bytes) != _PACK_HEADER_BYTES or hdr_bytes[:8] != b"PCSHPK01":
+                return None
+            version, entry_count, target_flags, view_heap_limit, raw_views_base = struct.unpack_from(
+                "<5I", hdr_bytes, 8
+            )
+            index_offset, payload_offset = struct.unpack_from("<2Q", hdr_bytes, 32)
+            if version != _PACK_FORMAT_VERSION or entry_count == 0 or entry_count > 250000:
+                return None
+            index_bytes = entry_count * _PACK_INDEX_ENTRY_BYTES
+            if (index_offset < _PACK_HEADER_BYTES or index_offset > total_bytes or
+                    index_bytes > total_bytes - index_offset or payload_offset > total_bytes or
+                    payload_offset < index_offset + index_bytes):
+                return None
+            f.seek(index_offset)
+            raw_idx = f.read(index_bytes)
+            if len(raw_idx) != index_bytes:
+                return None
+    except OSError:
+        return None
+
+    # Matches boxpcxs PackHeader layout (<5I4x2Q = 40 bytes) + totalBytes (<Q) + per-entry fields.
+    fp = _FNV1A64_OFFSET
+    fp = _fnv1a64_update(fp, struct.pack(
+        "<5I4x2Q", version, entry_count, target_flags, view_heap_limit, raw_views_base,
+        index_offset, payload_offset,
+    ))
+    fp = _fnv1a64_update(fp, struct.pack("<Q", total_bytes))
+    mv = memoryview(raw_idx)
+    for i in range(entry_count):
+        base = i * _PACK_INDEX_ENTRY_BYTES
+        fp = _fnv1a64_update(fp, mv[base:base + 32])
+        fp = _fnv1a64_update(fp, mv[base + 48:base + 68])
+    return fp if fp else 1
 
 
 def parse_results(raw, hashes):
@@ -110,7 +171,7 @@ def run_batch(exe, common, hashes, timeout):
     return results, cpu
 
 
-def run_host_batch(pack, hashes, timeout, jobs, host_exe, graphics_dir=None):
+def run_host_batch(pack, hashes, timeout, jobs, host_exe, graphics_dir=None, gpr_source_dir=None):
     """Run the shared runtime compiler in an isolated BoxPCXS host process."""
     if host_exe is None:
         raise ValueError("host_exe is required for a host batch")
@@ -125,9 +186,14 @@ def run_host_batch(pack, hashes, timeout, jobs, host_exe, graphics_dir=None):
         env.pop("PC_COMPAT_D3D12_HOST_PREWARM_PSOLIB", None)
         env["PC_COMPAT_D3D12_ASYNC_PSO_WORKERS"] = str(jobs)
         env.pop("PC_COMPAT_D3D12_HOST_PREWARM_MANIFEST", None)
+        env.pop("PC_COMPAT_D3D12_HOST_PREWARM_GPR_SOURCE_DIR", None)
+        env.pop("PC_COMPAT_D3D12_HOST_PREWARM_REKEY", None)
         mode = "warm-gfx" if graphics_dir is not None else "warm"
         if graphics_dir is not None:
             env["PC_COMPAT_D3D12_PSO_CACHE_DIR"] = str(graphics_dir.resolve())
+        if gpr_source_dir is not None:
+            env["PC_COMPAT_D3D12_HOST_PREWARM_GPR_SOURCE_DIR"] = str(gpr_source_dir.resolve())
+            env["PC_COMPAT_D3D12_HOST_PREWARM_REKEY"] = "1"
         cmd = [str(host_exe.resolve()), mode, str(pack.resolve()), str(manifest)]
         print(f"HOST_START targets={len(hashes)} jobs={jobs} "
               "mode=boxpcxs-host", flush=True)
@@ -151,15 +217,34 @@ def run_host_batch(pack, hashes, timeout, jobs, host_exe, graphics_dir=None):
 
 
 def resolve_graphics_warm_dir(directory, pack_path=None):
-    root = directory / "warm_graphics_v1"
+    """Resolve the pack-isolated warm_graphics_v1 directory.
+
+    When pack_path is provided, prefers the exact pack_<fingerprint> subdir
+    derived from the PCSHPK01 index (or <packName>.active if pack_path is not a
+    readable pack file), falling back only to legacy flat warm_graphics_v1/*.gpr
+    and never crossing into an unrelated pack_* directory by mtime.
+    """
+    root = Path(directory) / "warm_graphics_v1"
     if pack_path is not None:
-        ptr = root / f"{pack_path.name}.active"
+        pack_file = Path(pack_path)
+        fp = compute_pack_fingerprint(pack_file)
+        if fp is not None:
+            exact = root / f"pack_{fp:016x}"
+            if exact.is_dir():
+                return exact
+            if root.is_dir() and any(root.glob("*.gpr")):
+                return root
+            return exact
+        ptr = root / f"{pack_file.name}.active"
         if ptr.is_file():
-            sub = ptr.read_text(encoding="utf-8", errors="replace").strip().splitlines()
-            if sub:
-                candidate = root / sub[0].strip()
-                if candidate.is_dir():
-                    return candidate
+            sub_lines = ptr.read_text(encoding="utf-8", errors="replace").strip().splitlines()
+            if sub_lines:
+                sub = sub_lines[0].strip()
+                if sub and Path(sub).name == sub and sub not in (".", ".."):
+                    candidate = root / sub
+                    if candidate.is_dir():
+                        return candidate
+        return root
     if root.is_dir() and not any(root.glob("*.gpr")):
         pack_dirs = sorted(
             (p for p in root.glob("pack_*") if p.is_dir()),
@@ -171,9 +256,11 @@ def resolve_graphics_warm_dir(directory, pack_path=None):
     return root
 
 
-def select_graphics_records(directory, start=0, limit=None, pack_path=None):
+def select_graphics_records(directory, start=0, limit=None, pack_path=None, gpr_source_dir=None):
     """Select exact content-addressed native state records, not shader pairs."""
-    warm_dir = resolve_graphics_warm_dir(directory, pack_path)
+    warm_dir = Path(gpr_source_dir) if gpr_source_dir is not None else resolve_graphics_warm_dir(directory, pack_path)
+    if not warm_dir.is_dir():
+        return []
     records = sorted((p.stem, p.stat().st_size)
                      for p in warm_dir.glob("*.gpr")
                      if len(p.stem) == 64 and all(c in "0123456789abcdef" for c in p.stem))
@@ -185,6 +272,10 @@ def main():
     parser.add_argument("--exe", type=Path)
     parser.add_argument("--graphics", action="store_true",
                         help="Replay captured native Graphics PSO records using the native host")
+    parser.add_argument("--list-graphics-targets", action="store_true",
+                        help="Print sorted pack-isolated warm_graphics_v1 target hashes and exit")
+    parser.add_argument("--gpr-source-dir", type=Path,
+                        help="Read-only source directory of captured .gpr records for cross-pack rekey prewarm")
     parser.add_argument("--pack", type=Path)
     parser.add_argument("--out-dir", type=Path)
     parser.add_argument("--adapter", type=int)
@@ -202,6 +293,19 @@ def main():
     parser.add_argument("--batch-size", type=int, default=40)
     parser.add_argument("--timeout", type=float, default=180)
     args = parser.parse_args()
+    if args.list_graphics_targets:
+        if args.start_index < 0 or (args.limit is not None and args.limit <= 0):
+            parser.error("invalid target window")
+        graphics_dir = args.out_dir or (
+            Path(os.environ["PC_COMPAT_D3D12_PSO_CACHE_DIR"])
+            if os.environ.get("PC_COMPAT_D3D12_PSO_CACHE_DIR")
+            else (args.pack.resolve().parent if args.pack is not None else None)
+        )
+        if graphics_dir is None and args.gpr_source_dir is None:
+            parser.error("--list-graphics-targets requires --out-dir, --pack, --gpr-source-dir, or PC_COMPAT_D3D12_PSO_CACHE_DIR")
+        for sha, _ in select_graphics_records(graphics_dir, args.start_index, args.limit, args.pack, args.gpr_source_dir):
+            print(sha)
+        return 0
     if not (1 <= args.processes <= 64 and 1 <= args.batch_size <= 100 and args.timeout > 0):
         parser.error("invalid processes, batch size, or timeout")
     hosted = args.host_exe is not None
@@ -211,6 +315,10 @@ def main():
                      "and default adapter selection")
     if args.host_exe and not args.host_exe.is_file():
         parser.error("host executable does not exist")
+    if args.gpr_source_dir is not None and not args.graphics:
+        parser.error("--gpr-source-dir requires --graphics")
+    if args.gpr_source_dir is not None and not args.gpr_source_dir.is_dir():
+        parser.error("gpr source directory does not exist")
     if args.graphics:
         if not args.host_exe or args.known_compute or args.static_only or args.max_record_bytes is not None:
             parser.error("graphics replay requires --host-exe and no compute target filters")
@@ -229,7 +337,8 @@ def main():
     if args.graphics:
         graphics_dir = args.out_dir or Path(os.environ.get(
             "PC_COMPAT_D3D12_PSO_CACHE_DIR") or args.pack.resolve().parent)
-        targets = select_graphics_records(graphics_dir, args.start_index, args.limit, args.pack)
+        targets = select_graphics_records(
+            graphics_dir, args.start_index, args.limit, args.pack, args.gpr_source_dir)
     else:
         select = [str(args.exe.resolve()), *common, "--driver-worker", "--list-targets", "--quiet"]
         if args.known_compute:
@@ -266,7 +375,7 @@ def main():
                 batch = batches.popleft()
                 if hosted:
                     f = pool.submit(run_host_batch, args.pack, batch, args.timeout,
-                                    args.host_jobs, args.host_exe, graphics_dir)
+                                    args.host_jobs, args.host_exe, graphics_dir, args.gpr_source_dir)
                 else:
                     f = pool.submit(run_batch, args.exe.resolve(), common, batch, args.timeout)
                 active[f] = batch

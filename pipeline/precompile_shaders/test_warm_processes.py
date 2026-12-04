@@ -1,10 +1,20 @@
 """Regression tests for the worker completion protocol (no GPU required)."""
 import os
 from pathlib import Path
+import struct
 import subprocess
+import sys
+import tempfile
 import unittest
 from unittest import mock
-from warm_processes import parse_results, parse_host_results, run_host_batch
+from warm_processes import (
+    compute_pack_fingerprint,
+    parse_host_results,
+    parse_results,
+    resolve_graphics_warm_dir,
+    run_host_batch,
+    select_graphics_records,
+)
 
 A = "a" * 64
 B = "b" * 64
@@ -78,7 +88,143 @@ class WorkerReportTests(unittest.TestCase):
         self.assertIsNone(cpu)
         self.assertNotIn("PC_COMPAT_D3D12_HOST_PREWARM_PSOLIB", captured["env"])
         self.assertNotIn("PC_COMPAT_D3D12_HOST_PREWARM_MANIFEST", captured["env"])
+        self.assertNotIn("PC_COMPAT_D3D12_HOST_PREWARM_GPR_SOURCE_DIR", captured["env"])
+        self.assertNotIn("PC_COMPAT_D3D12_HOST_PREWARM_REKEY", captured["env"])
         self.assertEqual(captured["env"]["PC_COMPAT_D3D12_ASYNC_PSO_WORKERS"], "2")
+
+    def test_host_batch_cross_pack_gpr_source_dir_env_isolation(self):
+        captured = {}
+
+        def fake_run(cmd, cwd, env, capture_output, text, errors, timeout):
+            captured["cmd"] = cmd
+            captured["env"] = dict(env)
+            manifest = Path(cmd[3])
+            manifest.with_suffix(".txt.result").write_text(host_report(), encoding="ascii")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with tempfile.TemporaryDirectory() as td:
+            src_dir = Path(td) / "old_pack_gprs"
+            out_dir = Path(td) / "isolated_pso_cache"
+            src_dir.mkdir()
+            out_dir.mkdir()
+            with mock.patch("warm_processes.subprocess.run", side_effect=fake_run):
+                results, _ = run_host_batch(
+                    Path("shaders_wave3.pcshp"), [A, B], timeout=30, jobs=1,
+                    host_exe=Path("boxpcxs-host.exe"),
+                    graphics_dir=out_dir, gpr_source_dir=src_dir,
+                )
+            self.assertEqual(results, {A: ("warmed", 2.5), B: ("warmed", 3.0)})
+            self.assertEqual(captured["cmd"][1], "warm-gfx")
+            self.assertEqual(captured["env"]["PC_COMPAT_D3D12_PSO_CACHE_DIR"], str(out_dir.resolve()))
+            self.assertEqual(captured["env"]["PC_COMPAT_D3D12_HOST_PREWARM_GPR_SOURCE_DIR"], str(src_dir.resolve()))
+            self.assertEqual(captured["env"]["PC_COMPAT_D3D12_HOST_PREWARM_REKEY"], "1")
+
+
+def _write_minimal_pack(path, sha_byte=0x11):
+    """Build a minimal valid PCSHPK01 pack with one index entry."""
+    index_offset = 48
+    payload_offset = 48 + 68
+    payload = b"\x00" * 32
+    header = (
+        b"PCSHPK01"
+        + struct.pack("<5I4x2Q", 1, 1, 0x2003, 0, 0, index_offset, payload_offset)
+    )
+    entry = bytes([sha_byte]) * 32 + b"\x00" * 16 + struct.pack("<2IQI", 0, 0, payload_offset, len(payload))
+    path.write_bytes(header + entry + payload)
+
+
+class GraphicsWarmDirResolutionTests(unittest.TestCase):
+    def test_exact_pack_fingerprint_beats_stale_active_pointer(self):
+        with tempfile.TemporaryDirectory() as td:
+            cache = Path(td)
+            pack_a = cache / "shaders.pcshp"
+            _write_minimal_pack(pack_a, sha_byte=0x22)
+            fp = compute_pack_fingerprint(pack_a)
+            self.assertIsNotNone(fp)
+
+            root = cache / "warm_graphics_v1"
+            stale_dir = root / "pack_0000000000000001"
+            exact_dir = root / f"pack_{fp:016x}"
+            stale_dir.mkdir(parents=True)
+            exact_dir.mkdir(parents=True)
+            (stale_dir / f"{A}.gpr").write_bytes(b"stale")
+            (exact_dir / f"{B}.gpr").write_bytes(b"exact")
+            (root / "shaders.pcshp.active").write_text("pack_0000000000000001\n", encoding="ascii")
+
+            self.assertEqual(resolve_graphics_warm_dir(cache, pack_a), exact_dir)
+            self.assertEqual(select_graphics_records(cache, pack_path=pack_a), [(B, 5)])
+
+    def test_pack_isolation_rejects_unrelated_pack_mtime_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            cache = Path(td)
+            pack_b = cache / "shaders_b.pcshp"
+            _write_minimal_pack(pack_b, sha_byte=0x33)
+
+            root = cache / "warm_graphics_v1"
+            other_pack_dir = root / "pack_deadbeefcafebabe"
+            other_pack_dir.mkdir(parents=True)
+            (other_pack_dir / f"{A}.gpr").write_bytes(b"other")
+
+            self.assertEqual(select_graphics_records(cache, pack_path=pack_b), [])
+            # Synthetic non-existent pack path also must not leak another pack's dir.
+            self.assertEqual(select_graphics_records(cache, pack_path=cache / "missing.pcshp"), [])
+
+    def test_active_pointer_and_legacy_flat_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            cache = Path(td)
+            root = cache / "warm_graphics_v1"
+            sub = root / "pack_1234567890abcdef"
+            sub.mkdir(parents=True)
+            (sub / f"{A}.gpr").write_bytes(b"active")
+            (root / "synthetic.pcshp.active").write_text("pack_1234567890abcdef\n", encoding="ascii")
+
+            self.assertEqual(
+                select_graphics_records(cache, pack_path=cache / "synthetic.pcshp"),
+                [(A, 6)],
+            )
+            # Legacy flat .gpr works when pack_<fp> subdir does not yet exist.
+            pack_c = cache / "shaders_c.pcshp"
+            _write_minimal_pack(pack_c, sha_byte=0x44)
+            (root / f"{B}.gpr").write_bytes(b"flat")
+            self.assertEqual(select_graphics_records(cache, pack_path=pack_c), [(B, 4)])
+
+    def test_list_graphics_targets_cli(self):
+        with tempfile.TemporaryDirectory() as td:
+            cache = Path(td)
+            pack_a = cache / "shaders.pcshp"
+            _write_minimal_pack(pack_a, sha_byte=0x55)
+            fp = compute_pack_fingerprint(pack_a)
+            exact_dir = cache / "warm_graphics_v1" / f"pack_{fp:016x}"
+            exact_dir.mkdir(parents=True)
+            (exact_dir / f"{B}.gpr").write_bytes(b"1")
+            (exact_dir / f"{A}.gpr").write_bytes(b"2")
+            (exact_dir / "not_a_sha.gpr").write_bytes(b"3")
+
+            script = Path(__file__).resolve().parent / "warm_processes.py"
+            proc = subprocess.run(
+                [sys.executable, str(script), "--list-graphics-targets",
+                 "--out-dir", str(cache), "--pack", str(pack_a)],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(proc.stdout.splitlines(), [A, B])
+
+    def test_select_graphics_records_explicit_gpr_source_dir(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "v3_gprs"
+            dst = root / "isolated_dst"
+            src.mkdir()
+            dst.mkdir()
+            (src / f"{B}.gpr").write_bytes(b"11")
+            (src / f"{A}.gpr").write_bytes(b"222")
+            pack_new = root / "shaders_wave3.pcshp"
+            _write_minimal_pack(pack_new, sha_byte=0x77)
+            self.assertEqual(
+                select_graphics_records(dst, pack_path=pack_new, gpr_source_dir=src),
+                [(A, 3), (B, 2)],
+            )
+            # Without explicit gpr_source_dir, isolated dst stays empty (no leak).
+            self.assertEqual(select_graphics_records(dst, pack_path=pack_new), [])
 
 
 if __name__ == "__main__":

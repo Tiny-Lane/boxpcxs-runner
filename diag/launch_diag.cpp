@@ -309,17 +309,19 @@ void logPageAuditForensics(std::wostream& log, HANDLE process, const CONTEXT& ct
         uint64_t writeSeq, doubleAliasPoolACount;
         uint64_t poolABase, poolASize, poolBBase, poolBSize;
         uint64_t linearBase, linearSize, linearFirstPfn, overwriteMappedPoolACount;
+        uint64_t entriesAddress;
     } xmemHdr{};
+    static_assert(sizeof(XMemHeader) == sizeof(pc_compat::XMemAuditRing));
     std::vector<pc_compat::XMemAuditEntry> xmemEntries;
     bool hasXmem = false;
     if (xmemRingAddr && read(process, xmemRingAddr, xmemHdr) &&
         xmemHdr.magic == pc_compat::kXMemAuditMagic &&
         xmemHdr.version == pc_compat::kPageAuditVersion &&
-        xmemHdr.capacity == pc_compat::kXMemAuditCapacity) {
+        xmemHdr.capacity == pc_compat::kXMemAuditCapacity &&
+        xmemHdr.entriesAddress != 0ull) {
         xmemEntries.resize(xmemHdr.capacity);
         SIZE_T br = 0;
-        const Address entriesAddr = xmemRingAddr + offsetof(pc_compat::XMemAuditRing, entries);
-        if (ReadProcessMemory(process, reinterpret_cast<const void*>(entriesAddr),
+        if (ReadProcessMemory(process, reinterpret_cast<const void*>(xmemHdr.entriesAddress),
                               xmemEntries.data(), xmemEntries.size() * sizeof(pc_compat::XMemAuditEntry), &br)) {
             hasXmem = true;
         }
@@ -329,17 +331,19 @@ void logPageAuditForensics(std::wostream& log, HANDLE process, const CONTEXT& ct
         uint32_t magic, version, capacity, reserved;
         uint64_t writeSeq;
         uint64_t pad[3];
+        uint64_t entriesAddress;
     } xcrdHdr{};
+    static_assert(sizeof(XcrdHeader) == sizeof(pc_compat::XcrdapiAuditRing));
     std::vector<pc_compat::XcrdapiAuditEntry> xcrdEntries;
     bool hasXcrd = false;
     if (xcrdRingAddr && read(process, xcrdRingAddr, xcrdHdr) &&
         xcrdHdr.magic == pc_compat::kXcrdapiAuditMagic &&
         xcrdHdr.version == pc_compat::kPageAuditVersion &&
-        xcrdHdr.capacity == pc_compat::kXcrdapiAuditCapacity) {
+        xcrdHdr.capacity == pc_compat::kXcrdapiAuditCapacity &&
+        xcrdHdr.entriesAddress != 0ull) {
         xcrdEntries.resize(xcrdHdr.capacity);
         SIZE_T br = 0;
-        const Address entriesAddr = xcrdRingAddr + offsetof(pc_compat::XcrdapiAuditRing, entries);
-        if (ReadProcessMemory(process, reinterpret_cast<const void*>(entriesAddr),
+        if (ReadProcessMemory(process, reinterpret_cast<const void*>(xcrdHdr.entriesAddress),
                               xcrdEntries.data(), xcrdEntries.size() * sizeof(pc_compat::XcrdapiAuditEntry), &br)) {
             hasXcrd = true;
         }
