@@ -487,6 +487,8 @@ $fsrXboxShimDlls = @(
 $stagedFsrXboxGameRestores = [Collections.Generic.List[string]]::new()
 $stagedFsrDx12 = $false
 $fsrDx12StagePath = Join-Path $stage 'amd_fidelityfx_dx12.dll'
+$stagedXboxBvhBuilder = $false
+$xboxBvhBuilderStagePath = Join-Path $stage 'XboxBvhBuilder.dll'
 $result = 1
 
 try {
@@ -523,10 +525,10 @@ try {
         New-PlainDirectory (Split-Path -Parent $destination)
         $existing = Get-Item -LiteralPath $destination -Force -ErrorAction SilentlyContinue
         $archive = $asset.Extension -in $archiveExts
-        $isFsrXboxGameEntry = $entry -in $fsrXboxGameDlls
+        $isReplaceableGameDll = ($entry -in $fsrXboxGameDlls) -or ($entry -ieq 'XboxBvhBuilder.dll')
         if ($existing -and ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             $linkTarget = Get-LinkTargetOf $existing
-            if ($isFsrXboxGameEntry -and -not $archive) {
+            if ($isReplaceableGameDll -and -not $archive) {
                 Remove-Item -LiteralPath $destination -Force
                 Copy-Item -LiteralPath $source -Destination $destination -Force
                 continue
@@ -537,7 +539,7 @@ try {
         } elseif ($existing) {
             if ($archive -or $existing.PSIsContainer -or $existing.Length -ne $asset.Length -or
                 (Get-FileHash -LiteralPath $destination).Hash -ne (Get-FileHash -LiteralPath $source).Hash) {
-                if ($isFsrXboxGameEntry -and -not $archive -and -not $existing.PSIsContainer) {
+                if ($isReplaceableGameDll -and -not $archive -and -not $existing.PSIsContainer) {
                     Copy-Item -LiteralPath $source -Destination $destination -Force
                     continue
                 }
@@ -652,6 +654,38 @@ try {
     }
     foreach ($kv in $presetEnv.GetEnumerator()) {
         Set-ScopedEnv $kv.Key $kv.Value
+    }
+
+    $effectiveHwRt = [Environment]::GetEnvironmentVariable('PC_COMPAT_D3D12_HW_RT', 'Process')
+    $bvhShimSource = Join-Path $dllPath 'XboxBvhBuilder.dll'
+    $bvhGameSource = Join-Path $gameRoot 'XboxBvhBuilder.dll'
+    if ($effectiveHwRt -eq '0') {
+        if (Test-Path -LiteralPath $bvhGameSource -PathType Leaf) {
+            $existingBvh = Get-Item -LiteralPath $xboxBvhBuilderStagePath -Force -ErrorAction SilentlyContinue
+            $needsBvhRestore = $true
+            if ($existingBvh -and -not $existingBvh.PSIsContainer -and -not ($existingBvh.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                $gameBvhAsset = Get-Item -LiteralPath $bvhGameSource -Force
+                if ($existingBvh.Length -eq $gameBvhAsset.Length -and
+                    (Get-FileHash -LiteralPath $xboxBvhBuilderStagePath).Hash -eq (Get-FileHash -LiteralPath $bvhGameSource).Hash) {
+                    $needsBvhRestore = $false
+                }
+            }
+            if ($needsBvhRestore) {
+                if ($existingBvh -and ($existingBvh.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                    Remove-Item -LiteralPath $xboxBvhBuilderStagePath -Force
+                }
+                Copy-Item -LiteralPath $bvhGameSource -Destination $xboxBvhBuilderStagePath -Force
+            }
+        }
+        Write-Host 'XboxBvhBuilder.dll HW-RT shim disabled (PC_COMPAT_D3D12_HW_RT=0); using original game XboxBvhBuilder.dll.'
+    } elseif (Test-Path -LiteralPath $bvhShimSource -PathType Leaf) {
+        $existingBvh = Get-Item -LiteralPath $xboxBvhBuilderStagePath -Force -ErrorAction SilentlyContinue
+        if ($existingBvh -and ($existingBvh.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            Remove-Item -LiteralPath $xboxBvhBuilderStagePath -Force
+        }
+        Copy-Item -LiteralPath $bvhShimSource -Destination $xboxBvhBuilderStagePath -Force
+        $stagedXboxBvhBuilder = $true
+        Write-Host "Staged XboxBvhBuilder.dll into $substRoot from $bvhShimSource."
     }
 
     if ($resolvedShaderPack) {
@@ -861,6 +895,14 @@ try {
                 Copy-Item -LiteralPath $fsrGameSource -Destination $fsrStageDest -Force -ErrorAction SilentlyContinue
             } else {
                 Remove-Item -LiteralPath $fsrStageDest -Force -ErrorAction SilentlyContinue
+            }
+        }
+        if ($stagedXboxBvhBuilder) {
+            $bvhGameSource = Join-Path $gameRoot 'XboxBvhBuilder.dll'
+            if (Test-Path -LiteralPath $bvhGameSource -PathType Leaf) {
+                Copy-Item -LiteralPath $bvhGameSource -Destination $xboxBvhBuilderStagePath -Force -ErrorAction SilentlyContinue
+            } else {
+                Remove-Item -LiteralPath $xboxBvhBuilderStagePath -Force -ErrorAction SilentlyContinue
             }
         }
         foreach ($locked in $locks) { $locked.Dispose() }
