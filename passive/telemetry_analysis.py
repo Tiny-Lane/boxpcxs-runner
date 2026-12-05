@@ -83,14 +83,14 @@ _EXEC_LISTS_SUBPHASE_SPECS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     ),
     ("execRetireDestroy", ("execRetireDestroy", "retireDestroy", "exec_retire_destroy", "retire_destroy")),
     ("execSignal", ("execSignal", "signal", "exec_signal")),
-    # These timers are disjoint parts of ExecuteCommandListsX. Since boxpcxs
-    # 507701f, submitResidual already subtracts crossQueue and slotUpload, so
-    # both are accounted as sibling subphases. Do not add inlineRetire (already
-    # counted in retireDestroy) or the independently accumulated sync counters.
+    # The native timers deduct crossQueue, slotUpload and the UMA prologue
+    # from their enclosing phases. Mirror sync is included in prep and inline
+    # retire is included in retireDestroy.
     ("execRetireHandoff", ("handoff",)),
     ("execSubmitFenceWait", ("submitFenceWait",)),
     ("execCrossQueue", ("execCrossQueue", "crossQueue", "exec_cross_queue", "cross_queue")),
     ("execSlotUpload", ("execSlotUpload", "slotUpload", "exec_slot_upload", "slot_upload")),
+    ("execUmaPrologue", ("umaPrologue",)),
     ("execSubmitResidual", ("submitResidual",)),
     ("execPostTrack", ("postTrack",)),
     ("execPostValue", ("postValue",)),

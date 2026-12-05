@@ -42,7 +42,7 @@ class TelemetryReportTests(unittest.TestCase):
             "reuseWait=3.00ms mirrorSync=4.00ms uploadSync=1.00ms\n"
             "[pc_compat][phase_profile_exec_detail] nativeCalls=3 "
             "handoff=2.00ms inlineRetire=5.00ms submitFenceWait=3.00ms "
-            "submitResidual=4.00ms crossQueue=1.00ms slotUpload=35.00ms "
+            "submitResidual=4.00ms crossQueue=1.00ms slotUpload=1.00ms umaPrologue=34.00ms "
             "postTrack=4.00ms postValue=3.00ms postDescriptor=2.00ms "
             "postCleanup=6.00ms\n"
         )
@@ -55,8 +55,10 @@ class TelemetryReportTests(unittest.TestCase):
         self.assertEqual(result["execSubmitResidual"]["ms_per_3d_frame"], 2.0)
         self.assertEqual(result["execCrossQueue"]["total_ms"], 1.0)
         self.assertEqual(result["execCrossQueue"]["ms_per_3d_frame"], 0.5)
-        self.assertEqual(result["execSlotUpload"]["total_ms"], 35.0)
-        self.assertEqual(result["execSlotUpload"]["ms_per_3d_frame"], 17.5)
+        self.assertEqual(result["execSlotUpload"]["total_ms"], 1.0)
+        self.assertEqual(result["execSlotUpload"]["ms_per_3d_frame"], 0.5)
+        self.assertEqual(result["execUmaPrologue"]["total_ms"], 34.0)
+        self.assertEqual(result["execUmaPrologue"]["ms_per_3d_frame"], 17.0)
         self.assertEqual(result["execRetireDestroy"]["total_ms"], 5.0)
 
     def test_legacy_exec_detail_without_cross_queue_or_slot_upload(self):
@@ -73,6 +75,7 @@ class TelemetryReportTests(unittest.TestCase):
         )
         self.assertIsNone(result["execCrossQueue"])
         self.assertIsNone(result["execSlotUpload"])
+        self.assertIsNone(result["execUmaPrologue"])
         self.assertEqual(result["accounted"]["total_ms"], 90.0)
         self.assertEqual(result["unaccounted"]["total_ms"], 0.0)
 

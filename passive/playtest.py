@@ -1066,8 +1066,8 @@ def run_live_playtest(args: argparse.Namespace) -> int:
                             )
                             print(f"[auto_playtest] t={elapsed_wall:6.1f}s input #{seq_num} [{phase}/{stage}]: {wire}")
 
-                    # 4. Capture screenshot on cadence
-                    if hwnd != 0 and now_wall >= next_capture_wall:
+                    # 4. Optional screenshot; PrintWindow can wait on the title window.
+                    if not args.no_capture and hwnd != 0 and now_wall >= next_capture_wall:
                         in_3d = phase in ("3d_cutscene", "3d_extended_flow")
                         if in_3d:
                             shot3d_seq += 1
@@ -1161,6 +1161,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--scenario", type=str, default="", help="Optional JSON input schedule")
     p.add_argument("--wait-compute-prewarm", action="store_true",
                    help="Wait for the telemetry compute-prewarm queue to settle before input release")
+    p.add_argument(
+        "--no-capture",
+        action="store_true",
+        help="Disable window screenshots while retaining input scheduling and telemetry collection",
+    )
     p.add_argument(
         "--capture-interval-3d",
         type=float,
