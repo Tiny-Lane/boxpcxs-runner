@@ -43,36 +43,22 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $runnerRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).ProviderPath
-$manifestPath = (Resolve-Path -LiteralPath $Manifest).ProviderPath
-$manifestDir = Split-Path -Parent $manifestPath
-$cfg = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json -Depth 16
-if ($cfg.schema_version -ne 1) {
-    throw "Unsupported manifest schema_version: $($cfg.schema_version)"
-}
+. (Join-Path $runnerRoot 'runner/manifest.ps1')
+$manifestInfo = Read-RunnerManifest $Manifest
+$manifestPath = $manifestInfo.Path
+$manifestDir = $manifestInfo.Directory
+$cfg = $manifestInfo.Config
 if (-not $cfg.PSObject.Properties['mapped'] -or -not $cfg.mapped) {
     throw "Manifest '$manifestPath' does not define a 'mapped' configuration block."
 }
 $mappedCfg = $cfg.mapped
-
-function Get-OptionalProp([object]$Obj, [string]$Name, $Default = $null) {
-    if ($null -eq $Obj) { return $Default }
-    $prop = $Obj.PSObject.Properties[$Name]
-    if ($null -eq $prop -or $null -eq $prop.Value) { return $Default }
-    return $prop.Value
-}
-
-function Resolve-ManifestPath([string]$RelOrAbs) {
-    if ([string]::IsNullOrWhiteSpace($RelOrAbs)) { return $null }
-    if ([System.IO.Path]::IsPathRooted($RelOrAbs)) { return [System.IO.Path]::GetFullPath($RelOrAbs) }
-    return [System.IO.Path]::GetFullPath((Join-Path $manifestDir $RelOrAbs))
-}
 
 function Resolve-DefaultDllDirectory {
     if ($DllDirectory) {
         return (Resolve-Path -LiteralPath $DllDirectory).ProviderPath
     }
     $runtimeCfg = Get-OptionalProp $cfg 'runtime' $null
-    $manifestBin = Resolve-ManifestPath (Get-OptionalProp $runtimeCfg 'default_runtime_bin' $null)
+    $manifestBin = Resolve-ManifestPath (Get-OptionalProp $runtimeCfg 'default_runtime_bin') $manifestDir
     if ($manifestBin -and (Test-Path -LiteralPath $manifestBin -PathType Container)) {
         return $manifestBin
     }
@@ -162,12 +148,7 @@ $presetPack = $null
 $presetPsoCacheDir = $null
 $presetEnv = [ordered]@{}
 if (-not [string]::IsNullOrWhiteSpace($Preset)) {
-    $presetsObj = Get-OptionalProp $mappedCfg 'presets' $null
-    $presetCfg = Get-OptionalProp $presetsObj $Preset $null
-    if (-not $presetCfg) {
-        $avail = if ($presetsObj) { @($presetsObj.PSObject.Properties.Name) -join ', ' } else { '<none>' }
-        throw "Unknown preset '$Preset' in manifest '$manifestPath'. Available: $avail"
-    }
+    $presetCfg = Get-ManifestPreset $mappedCfg $Preset $manifestPath
     $reqProfile = Get-OptionalProp $presetCfg 'require_console_profile' $null
     if ($reqProfile -and $ConsoleProfile -ne [string]$reqProfile) {
         throw "-Preset $Preset requires -ConsoleProfile $reqProfile."
@@ -181,7 +162,7 @@ if (-not [string]::IsNullOrWhiteSpace($Preset)) {
     }
     $presetPackRel = Get-OptionalProp $presetCfg 'shader_pack' $null
     if ($presetPackRel) {
-        $presetPack = Resolve-ManifestPath ([string]$presetPackRel)
+        $presetPack = Resolve-ManifestPath $presetPackRel $manifestDir
         $abiCheck = Get-OptionalProp $presetCfg 'pack_abi_check' $null
         if ($abiCheck -and -not $DryRun) {
             Test-PcshPackHeaderAbi -PackFile $presetPack -AbiCheck $abiCheck
@@ -189,7 +170,7 @@ if (-not [string]::IsNullOrWhiteSpace($Preset)) {
     }
     $presetPsoCacheDirRel = Get-OptionalProp $presetCfg 'pso_cache_dir' $null
     if ($presetPsoCacheDirRel) {
-        $presetPsoCacheDir = Resolve-ManifestPath ([string]$presetPsoCacheDirRel)
+        $presetPsoCacheDir = Resolve-ManifestPath $presetPsoCacheDirRel $manifestDir
     }
     $presetEnvObj = Get-OptionalProp $presetCfg 'env' $null
     if ($presetEnvObj) {
@@ -207,7 +188,7 @@ $gameRootRel = Get-OptionalProp $mappedCfg 'game_root' $null
 if (-not $gameRootRel) {
     throw "Manifest '$manifestPath' requires mapped.game_root."
 }
-$gameRoot = Resolve-ManifestPath ([string]$gameRootRel)
+$gameRoot = Resolve-ManifestPath $gameRootRel $manifestDir
 $targetName = [string](Get-OptionalProp $mappedCfg 'target_exe' '')
 if ([string]::IsNullOrWhiteSpace($targetName)) {
     throw "Manifest '$manifestPath' requires mapped.target_exe."
@@ -221,23 +202,19 @@ if ($substDrive -notmatch '^[A-Za-z]:$') {
 }
 $substRoot = $substDrive + '\'
 $packageId = [string](Get-OptionalProp $mappedCfg 'package_id' '')
-$titleHooksRel = Get-OptionalProp $mappedCfg 'title_hooks_dll' $null
-$titleHooksDefault = if ($titleHooksRel) { Resolve-ManifestPath ([string]$titleHooksRel) } else { $null }
-$configIniRel = Get-OptionalProp $mappedCfg 'config_ini' $null
-$configIniDefault = if ($configIniRel) { Resolve-ManifestPath ([string]$configIniRel) } else { $null }
-$defaultShaderPackRel = Get-OptionalProp $mappedCfg 'default_shader_pack' $null
-$defaultShaderPack = if ($defaultShaderPackRel) { Resolve-ManifestPath ([string]$defaultShaderPackRel) } else { $null }
-$defaultPsoCacheDirRel = Get-OptionalProp $mappedCfg 'default_pso_cache_dir' $null
-$defaultPsoCacheDir = if ($defaultPsoCacheDirRel) { Resolve-ManifestPath ([string]$defaultPsoCacheDirRel) } else { $null }
+$titleHooksDefault = Resolve-ManifestPath (Get-OptionalProp $mappedCfg 'title_hooks_dll') $manifestDir
+$configIniDefault = Resolve-ManifestPath (Get-OptionalProp $mappedCfg 'config_ini') $manifestDir
+$defaultShaderPack = Resolve-ManifestPath (Get-OptionalProp $mappedCfg 'default_shader_pack') $manifestDir
+$defaultPsoCacheDir = Resolve-ManifestPath (Get-OptionalProp $mappedCfg 'default_pso_cache_dir') $manifestDir
 $resolvedPsoCacheDir = if ($presetPsoCacheDir) { $presetPsoCacheDir } else { $defaultPsoCacheDir }
 $fallbackShaderPackName = [string](Get-OptionalProp $mappedCfg 'fallback_shader_pack_name' '')
 if (-not $fallbackShaderPackName -and $defaultShaderPack) {
     $fallbackShaderPackName = [System.IO.Path]::GetFileName($defaultShaderPack)
 }
-$defaultWorkDir = Resolve-ManifestPath ([string](Get-OptionalProp $mappedCfg 'work_dir' 'work'))
-$workOverrideRoot = Resolve-ManifestPath ([string](Get-OptionalProp $mappedCfg 'work_override_root' 'build'))
-$defaultReportDir = Resolve-ManifestPath ([string](Get-OptionalProp $mappedCfg 'report_dir' 'build'))
-$playSessionsDir = Resolve-ManifestPath ([string](Get-OptionalProp $mappedCfg 'play_sessions_dir' 'build/play_sessions'))
+$defaultWorkDir = Resolve-ManifestPath (Get-OptionalProp $mappedCfg 'work_dir' 'work') $manifestDir
+$workOverrideRoot = Resolve-ManifestPath (Get-OptionalProp $mappedCfg 'work_override_root' 'build') $manifestDir
+$defaultReportDir = Resolve-ManifestPath (Get-OptionalProp $mappedCfg 'report_dir' 'build') $manifestDir
+$playSessionsDir = Resolve-ManifestPath (Get-OptionalProp $mappedCfg 'play_sessions_dir' 'build/play_sessions') $manifestDir
 $sessionPrefix = [string](Get-OptionalProp $mappedCfg 'session_prefix' 'session')
 
 $dllPath = Resolve-DefaultDllDirectory
@@ -838,10 +815,6 @@ try {
         Set-ScopedEnv 'PC_COMPAT_TELEMETRY_FILE' $effectiveTelemetryFile
         Write-Host "In-process telemetry file: $effectiveTelemetryFile"
     }
-    if ($NoDebugger -or $TelemetryPath) {
-        Set-ScopedEnvIfUnset 'PC_COMPAT_D3D12_PHASE_PROFILE' '1'
-    }
-
     Set-ScopedEnv 'TEMP' $work
     Set-ScopedEnv 'TMP' $work
 

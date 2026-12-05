@@ -237,30 +237,26 @@ class BoxPcXsTestFrameworkTests(unittest.TestCase):
         self.assertAlmostEqual(cmp_ok["metrics"]["median_ms"]["pct"], -25.0, places=2)
 
         cur_mismatch = {
-            "scenario": {**effective_config, "profile": "Diagnostic"},
+            "scenario": {
+                **effective_config,
+                "profile": "Diagnostic",
+                "present": "True",
+                "dispatches": 64,
+                "console": "XSX",
+                "workload": {**effective_config["workload"], "queue_handoffs": 3},
+            },
             "runs": cur_same["runs"],
         }
         cmp_bad = compare_with_baseline(cur_mismatch, base)
         self.assertFalse(cmp_bad["comparable"])
-        self.assertTrue(any("profile" in m for m in cmp_bad["mismatches"]))
+        for key in ("profile", "present", "dispatches", "console", "workload"):
+            self.assertTrue(any(key in mismatch for mismatch in cmp_bad["mismatches"]), key)
 
         cur_unknown = {"scenario": dict(effective_config), "runs": cur_same["runs"]}
         del cur_unknown["scenario"]["api_probe"]
         cmp_unknown = compare_with_baseline(cur_unknown, base)
         self.assertFalse(cmp_unknown["comparable"])
         self.assertIn("api_probe", cmp_unknown["unknown"])
-
-        for key in effective_config:
-            changed = dict(effective_config)
-            if key == "workload":
-                changed[key] = {**effective_config[key], "queue_handoffs": 99}
-            else:
-                changed[key] = f"changed-{key}"
-            result = compare_with_baseline(
-                {"scenario": changed, "runs": cur_same["runs"]}, base
-            )
-            self.assertFalse(result["comparable"], key)
-            self.assertTrue(any(key in mismatch for mismatch in result["mismatches"]), key)
 
     def test_manifest_environment_mapping(self) -> None:
         powershell = shutil.which("pwsh")

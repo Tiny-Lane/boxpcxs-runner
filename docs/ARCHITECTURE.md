@@ -27,6 +27,7 @@ Title Adapter Repo (manifest + title hooks + scenarios/caches)
 
 ## Verification & Isolation Invariants
 
+- **Read-only previews**: `-DryRun` resolves the launch, active run, or precompile plan before starting work. Passive previews skip staging and report writes.
 - **Isolated runs**: Active benchmarks copy required runtime binaries into a fresh per-run directory and record SHA-256 hashes, Git revision/dirty state, console profile, and runtime switches; they never overwrite `boxpcxs/bin`.
 - **No false passes**: Non-zero exit codes, timeouts, missing `result.json`, mismatched scenario/dispatch/present counts, or any non-zero GPU check fail the run. Pixel comparison supplements exact GPU readback validation and never replaces it.
 - **Clean separation of profiles**: `Release` and `Performance` disable heavy audit rings, trace dumps, and D3D12 debug layers; `Diagnostic` and `Debug` opt into them explicitly so diagnostic overhead never contaminates performance baselines.

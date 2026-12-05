@@ -3,21 +3,19 @@
 
 from __future__ import annotations
 
-import argparse
-import ctypes
-from ctypes import wintypes
 import datetime as dt
 import json
 import math
-import os
 from pathlib import Path
 import re
-import shutil
 import statistics
-import subprocess
 import sys
-import time
 from typing import Any, Dict, List, Optional, Tuple
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from collectors.telemetry_fields import find_top_level_eq, split_top_level_tokens
 
 try:
     from PIL import Image
@@ -199,60 +197,11 @@ def _parse_flat_kv_tokens(rest: str) -> Dict[str, Any]:
     return out
 
 
-def _split_top_level_tokens(rest: str) -> List[str]:
-    """Split whitespace-delimited tokens without breaking nested (...) or [...] groups."""
-    tokens: List[str] = []
-    buf: List[str] = []
-    paren_depth = 0
-    bracket_depth = 0
-    for ch in rest:
-        if ch == "(":
-            paren_depth += 1
-            buf.append(ch)
-        elif ch == ")":
-            if paren_depth > 0:
-                paren_depth -= 1
-            buf.append(ch)
-        elif ch == "[":
-            bracket_depth += 1
-            buf.append(ch)
-        elif ch == "]":
-            if bracket_depth > 0:
-                bracket_depth -= 1
-            buf.append(ch)
-        elif ch.isspace() and paren_depth == 0 and bracket_depth == 0:
-            if buf:
-                tokens.append("".join(buf))
-                buf.clear()
-        else:
-            buf.append(ch)
-    if buf:
-        tokens.append("".join(buf))
-    return tokens
-
-
-def _find_top_level_eq(tok: str) -> int:
-    paren_depth = 0
-    bracket_depth = 0
-    for i, ch in enumerate(tok):
-        if ch == "(":
-            paren_depth += 1
-        elif ch == ")" and paren_depth > 0:
-            paren_depth -= 1
-        elif ch == "[":
-            bracket_depth += 1
-        elif ch == "]" and bracket_depth > 0:
-            bracket_depth -= 1
-        elif ch == "=" and paren_depth == 0 and bracket_depth == 0:
-            return i
-    return -1
-
-
 def _parse_kv_tokens(rest: str) -> Dict[str, Any]:
     """Parse flat k=v tokens plus nested (...) and [...] sub-groups."""
     out: Dict[str, Any] = {}
-    for tok in _split_top_level_tokens(rest):
-        eq_idx = _find_top_level_eq(tok)
+    for tok in split_top_level_tokens(rest):
+        eq_idx = find_top_level_eq(tok)
         if eq_idx < 0:
             m_grp = _RE_GROUP_TOKEN.match(tok)
             if m_grp and "=" in m_grp.group(2):

@@ -8,6 +8,11 @@ import sys
 from pathlib import Path
 from typing import Any
 
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from collectors.telemetry_fields import find_top_level_eq, split_top_level_tokens
+
 KV = re.compile(r"([A-Za-z_][\w]*)=([^\s]+)")
 
 
@@ -36,57 +41,9 @@ def _strip_unmatched_closers(value: str) -> str:
     return cleaned
 
 
-def _split_top_level_tokens(body: str) -> list[str]:
-    tokens: list[str] = []
-    buf: list[str] = []
-    paren_depth = 0
-    bracket_depth = 0
-    for ch in body:
-        if ch == "(":
-            paren_depth += 1
-            buf.append(ch)
-        elif ch == ")":
-            if paren_depth > 0:
-                paren_depth -= 1
-            buf.append(ch)
-        elif ch == "[":
-            bracket_depth += 1
-            buf.append(ch)
-        elif ch == "]":
-            if bracket_depth > 0:
-                bracket_depth -= 1
-            buf.append(ch)
-        elif ch.isspace() and paren_depth == 0 and bracket_depth == 0:
-            if buf:
-                tokens.append("".join(buf))
-                buf.clear()
-        else:
-            buf.append(ch)
-    if buf:
-        tokens.append("".join(buf))
-    return tokens
-
-
-def _find_top_level_eq(tok: str) -> int:
-    paren_depth = 0
-    bracket_depth = 0
-    for idx, ch in enumerate(tok):
-        if ch == "(":
-            paren_depth += 1
-        elif ch == ")" and paren_depth > 0:
-            paren_depth -= 1
-        elif ch == "[":
-            bracket_depth += 1
-        elif ch == "]" and bracket_depth > 0:
-            bracket_depth -= 1
-        elif ch == "=" and paren_depth == 0 and bracket_depth == 0:
-            return idx
-    return -1
-
-
 def _parse_telemetry_group(body: str, prefix: str, out: dict[str, Any]) -> None:
-    for tok in _split_top_level_tokens(body):
-        eq_idx = _find_top_level_eq(tok)
+    for tok in split_top_level_tokens(body):
+        eq_idx = find_top_level_eq(tok)
         if eq_idx < 0:
             m_grp = re.fullmatch(r"([A-Za-z_]\w*)\((.*)\)", tok)
             if m_grp and "=" in m_grp.group(2):

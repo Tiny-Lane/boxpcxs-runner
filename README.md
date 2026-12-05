@@ -27,11 +27,14 @@ Unified, target-agnostic runner, diagnostic launcher, shader PSO precompiler, an
 | `Diagnostic` | 1 | 1 | 1 | 0 | 0 |
 | `Debug` | 1 | 1 | 1 | 0 | 1 |
 
+Mapped titles can collect frame telemetry during ordinary play. Set
+`PC_COMPAT_D3D12_PHASE_PROFILE=1` for CPU phase timings or
+`PC_COMPAT_D3D12_DRED=1` to force Windows device-removal diagnostics.
+
 ## Usage
 
 ```powershell
 # Run framework & prewarm regression tests
-pwsh -NoProfile -File tests/test_manifest_env.ps1
 python -m unittest discover -s tests -v
 python -m unittest discover -s pipeline/precompile_shaders -p "test_*.py" -v
 

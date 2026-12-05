@@ -60,27 +60,12 @@ $fwRoot = $PSScriptRoot
 . (Join-Path $fwRoot 'runner/process.ps1')
 . (Join-Path $fwRoot 'collectors/telemetry.ps1')
 . (Join-Path $fwRoot 'pipeline/prewarm.ps1')
-. (Join-Path $fwRoot 'runner/manifest_env.ps1')
+. (Join-Path $fwRoot 'runner/manifest.ps1')
 
-$manifestPath = (Resolve-Path -LiteralPath $Manifest).Path
-$manifestDir = Split-Path -Parent $manifestPath
-$cfg = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json -Depth 16
-if ($cfg.schema_version -ne 1) {
-    throw "Unsupported manifest schema_version: $($cfg.schema_version)"
-}
-
-function Get-OptionalProp([object]$Obj, [string]$Name, $Default = $null) {
-    if ($null -eq $Obj) { return $Default }
-    $prop = $Obj.PSObject.Properties[$Name]
-    if ($null -eq $prop -or $null -eq $prop.Value) { return $Default }
-    return $prop.Value
-}
-
-function Resolve-ManifestPath([string]$RelOrAbs) {
-    if ([string]::IsNullOrWhiteSpace($RelOrAbs)) { return $null }
-    if ([System.IO.Path]::IsPathRooted($RelOrAbs)) { return [System.IO.Path]::GetFullPath($RelOrAbs) }
-    return [System.IO.Path]::GetFullPath((Join-Path $manifestDir $RelOrAbs))
-}
+$manifestInfo = Read-RunnerManifest $Manifest
+$manifestPath = $manifestInfo.Path
+$manifestDir = $manifestInfo.Directory
+$cfg = $manifestInfo.Config
 
 $defaultsCfg = Get-OptionalProp $cfg 'defaults' ([pscustomobject]@{})
 $runtimeCfg = Get-OptionalProp $cfg 'runtime' ([pscustomobject]@{})
@@ -110,21 +95,16 @@ if ($Action -eq 'precompile') {
         $packRel = Get-OptionalProp $mappedCfg 'default_shader_pack' $null
         $outDirRel = Get-OptionalProp $mappedCfg 'default_pso_cache_dir' $null
         if (-not [string]::IsNullOrWhiteSpace($Preset)) {
-            $presetsObj = Get-OptionalProp $mappedCfg 'presets' $null
-            $presetCfg = Get-OptionalProp $presetsObj $Preset $null
-            if (-not $presetCfg) {
-                $avail = if ($presetsObj) { @($presetsObj.PSObject.Properties.Name) -join ', ' } else { '<none>' }
-                throw "Unknown preset '$Preset' in manifest '$manifestPath'. Available: $avail"
-            }
+            $presetCfg = Get-ManifestPreset $mappedCfg $Preset $manifestPath
             $presetPackRel = Get-OptionalProp $presetCfg 'shader_pack' $null
             $presetPsoCacheDirRel = Get-OptionalProp $presetCfg 'pso_cache_dir' $null
             if ($presetPackRel) { $packRel = $presetPackRel }
             if ($presetPsoCacheDirRel) { $outDirRel = $presetPsoCacheDirRel }
         }
-        if ($packRel) { $packPath = Resolve-ManifestPath ([string]$packRel) }
-        if ($outDirRel) { $outDir = Resolve-ManifestPath ([string]$outDirRel) }
+        if ($packRel) { $packPath = Resolve-ManifestPath $packRel $manifestDir }
+        if ($outDirRel) { $outDir = Resolve-ManifestPath $outDirRel $manifestDir }
     } elseif ($cfg.PSObject.Properties['shaders'] -and $cfg.shaders) {
-        $pDir = Resolve-ManifestPath (Get-OptionalProp $cfg.shaders 'pack_dir' $null)
+        $pDir = Resolve-ManifestPath (Get-OptionalProp $cfg.shaders 'pack_dir') $manifestDir
         $pName = Get-OptionalProp $cfg.shaders 'pack_name' $null
         if ($pDir -and $pName) { $packPath = Join-Path $pDir $pName }
         $outDir = $pDir
@@ -137,6 +117,10 @@ if ($Action -eq 'precompile') {
         $argsList += '-NativeHost'
     }
     if ($PrecompileArgs) { $argsList += $PrecompileArgs }
+    if ($DryRun) {
+        [ordered]@{ action = $Action; script = $precompileScript; arguments = $argsList } | ConvertTo-Json -Depth 4
+        exit 0
+    }
     & $precompileScript @argsList
     exit $LASTEXITCODE
 }
@@ -192,9 +176,9 @@ if ($manifestKind -eq 'active_demo' -and $StreamingHook -and $effMode -in @('sta
     throw '-StreamingHook requires a UMA buffer mode (uma-buffer, uma-linear, or uma-tiled)'
 }
 
-$effRuntimeBin = if ($RuntimeBin) { [System.IO.Path]::GetFullPath($RuntimeBin) } else { Resolve-ManifestPath (Get-OptionalProp $runtimeCfg 'default_runtime_bin' $null) }
-$effTranscoder = if ($Transcoder) { [System.IO.Path]::GetFullPath($Transcoder) } elseif ($env:PC_COMPAT_SHADER_TRANSCODER) { [System.IO.Path]::GetFullPath($env:PC_COMPAT_SHADER_TRANSCODER) } else { Resolve-ManifestPath (Get-OptionalProp $runtimeCfg 'default_transcoder' $null) }
-$effOutRoot = if ($OutRoot) { [System.IO.Path]::GetFullPath($OutRoot) } elseif (Get-OptionalProp $defaultsCfg 'out_root' $null) { Resolve-ManifestPath ([string]$defaultsCfg.out_root) } else { Join-Path $manifestDir 'results' }
+$effRuntimeBin = if ($RuntimeBin) { [System.IO.Path]::GetFullPath($RuntimeBin) } else { Resolve-ManifestPath (Get-OptionalProp $runtimeCfg 'default_runtime_bin') $manifestDir }
+$effTranscoder = if ($Transcoder) { [System.IO.Path]::GetFullPath($Transcoder) } elseif ($env:PC_COMPAT_SHADER_TRANSCODER) { [System.IO.Path]::GetFullPath($env:PC_COMPAT_SHADER_TRANSCODER) } else { Resolve-ManifestPath (Get-OptionalProp $runtimeCfg 'default_transcoder') $manifestDir }
+$effOutRoot = if ($OutRoot) { [System.IO.Path]::GetFullPath($OutRoot) } elseif (Get-OptionalProp $defaultsCfg 'out_root') { Resolve-ManifestPath $defaultsCfg.out_root $manifestDir } else { Join-Path $manifestDir 'results' }
 
 # Passive / mapped title automated playtest dispatch.
 if ($manifestKind -in @('passive_title', 'mapped_title')) {
@@ -203,7 +187,6 @@ if ($manifestKind -in @('passive_title', 'mapped_title')) {
     }
     $runStamp = if ($Tag) { "verify_$Tag" } else { (Get-Date).ToUniversalTime().ToString('yyyyMMdd-HHmmss-fff') + '-passive' }
     $passiveRunDir = Join-Path $effOutRoot $runStamp
-    New-Item -ItemType Directory -Force -Path $passiveRunDir | Out-Null
 
     $playtestScript = Join-Path $fwRoot 'passive/playtest.py'
     $playtestArgs = @($playtestScript, '--manifest', $manifestPath, '--out-dir', $passiveRunDir)
@@ -215,7 +198,11 @@ if ($manifestKind -in @('passive_title', 'mapped_title')) {
     if ($NativeHost) { $playtestArgs += '--native-host' }
     if ($DebugLayer) { $playtestArgs += '--debug-layer' }
     if ($WaitComputePrewarm) { $playtestArgs += '--wait-compute-prewarm' }
-    if ($DryRun) { $playtestArgs += '--no-launch' }
+    Write-Host "PASSIVE_RESULT_DIR=$passiveRunDir"
+    if ($DryRun) {
+        & python @playtestArgs --no-launch --no-write
+        exit $LASTEXITCODE
+    }
 
     # Apply manifest default & env_map environment bindings for child commands.
     foreach ($envGroup in @((Get-OptionalProp $defaultsCfg 'env' $null), (Get-OptionalProp $passiveCfg 'env' $null))) {
@@ -247,14 +234,29 @@ if ($manifestKind -in @('passive_title', 'mapped_title')) {
         memory_audit_disabled = if ($NoMemoryAudit) { '1' } else { '0' }
         capture_every         = [string]$CaptureEvery
     }
-    $passiveMappedEnv = Resolve-TargetEnvironment -EnvMap (Get-OptionalProp $cfg 'env_map' $null) -Values $passiveValues -Kind $manifestKind
+    $passiveMappedEnv = Resolve-TargetEnvironment -EnvMap (Get-OptionalProp $cfg 'env_map') -Values $passiveValues
     foreach ($entry in $passiveMappedEnv.GetEnumerator()) {
         Set-Item -Path ("Env:" + $entry.Key) -Value ([string]$entry.Value)
     }
 
-    Write-Host "PASSIVE_RESULT_DIR=$passiveRunDir"
     & python @playtestArgs
     exit $LASTEXITCODE
+}
+
+# Preview active runs before any build, translation or staging commands.
+if ($DryRun) {
+    [ordered]@{
+        action = $Action
+        profile = $Profile
+        mode = $effMode
+        api_probe = $effApiProbe
+        frames = $effFrames
+        dispatches = $effDispatches
+        out_root = $effOutRoot
+        build = [bool]$Build
+        translate = [bool]$Translate
+    } | ConvertTo-Json
+    exit 0
 }
 
 $effD3D12Dll = if ($D3D12Dll) { [System.IO.Path]::GetFullPath($D3D12Dll) } else { $null }
@@ -284,14 +286,14 @@ if (Get-OptionalProp $buildCfg 'materials_command' $null) {
 }
 
 $shadersCfg = Get-OptionalProp $cfg 'shaders' $null
-$packDir = Resolve-ManifestPath (Get-OptionalProp $shadersCfg 'pack_dir' $null)
+$packDir = Resolve-ManifestPath (Get-OptionalProp $shadersCfg 'pack_dir') $manifestDir
 $packName = Get-OptionalProp $shadersCfg 'pack_name' $null
 $packPath = if ($packDir -and $packName) { Join-Path $packDir $packName } else { $null }
 if ($Translate -and $packDir -and (Get-OptionalProp $shadersCfg 'inputs' $null)) {
     if ([string]::IsNullOrWhiteSpace($effTranscoder)) {
         throw '-Translate requires -Transcoder <path>, PC_COMPAT_SHADER_TRANSCODER, or runtime.default_transcoder in manifest.'
     }
-    $shaderInputs = @($shadersCfg.inputs | ForEach-Object { Resolve-ManifestPath $_ })
+    $shaderInputs = @($shadersCfg.inputs | ForEach-Object { Resolve-ManifestPath $_ $manifestDir })
     $maxWave = if (Get-OptionalProp $shadersCfg 'max_wave' $null) { [int]$shadersCfg.max_wave } else { 32 }
     $jobs = if (Get-OptionalProp $shadersCfg 'jobs' $null) { [int]$shadersCfg.jobs } else { 3 }
     Invoke-ShaderTranslation -TranscoderPath $effTranscoder -PackDir $packDir -PackName $packName -ShaderInputs $shaderInputs -MaxWave $maxWave -Jobs $jobs
@@ -316,11 +318,11 @@ $comparePy = Join-Path $fwRoot 'validators/compare_bmp.py'
 $reportPy = Join-Path $fwRoot 'reports/report.py'
 
 $execCfg = Get-OptionalProp $cfg 'executables' $null
-$pcExe = Resolve-ManifestPath (Get-OptionalProp $execCfg 'pc' $null)
-$xboxExeSrc = Resolve-ManifestPath (Get-OptionalProp $execCfg 'xbox' $null)
-$hookDllSrc = Resolve-ManifestPath (Get-OptionalProp $execCfg 'hook_dll' $null)
-$computeShaderPath = Resolve-ManifestPath (Get-OptionalProp $shadersCfg 'compute_shader' $null)
-$materialsDir = Resolve-ManifestPath (Get-OptionalProp $buildCfg 'materials_dir' $null)
+$pcExe = Resolve-ManifestPath (Get-OptionalProp $execCfg 'pc') $manifestDir
+$xboxExeSrc = Resolve-ManifestPath (Get-OptionalProp $execCfg 'xbox') $manifestDir
+$hookDllSrc = Resolve-ManifestPath (Get-OptionalProp $execCfg 'hook_dll') $manifestDir
+$computeShaderPath = Resolve-ManifestPath (Get-OptionalProp $shadersCfg 'compute_shader') $manifestDir
+$materialsDir = Resolve-ManifestPath (Get-OptionalProp $buildCfg 'materials_dir') $manifestDir
 
 $runtimeGitRoot = if ($effD3D12Dll) { Split-Path -Parent $effD3D12Dll } else { $effRuntimeBin }
 $gitMeta = [ordered]@{
@@ -413,7 +415,7 @@ function Invoke-SingleRun([int]$IterIndex) {
         frames                = [string]$effFrames
         dispatches            = [string]$effDispatches
     }
-    $mappedTargetEnv = Resolve-TargetEnvironment -EnvMap (Get-OptionalProp $cfg 'env_map' $null) -Values $targetValues -Kind $manifestKind
+    $mappedTargetEnv = Resolve-TargetEnvironment -EnvMap (Get-OptionalProp $cfg 'env_map') -Values $targetValues
     foreach ($entry in $mappedTargetEnv.GetEnumerator()) {
         $runtimeEnv[$entry.Key] = [string]$entry.Value
     }
@@ -442,7 +444,7 @@ function Invoke-SingleRun([int]$IterIndex) {
         $stageDir = Join-Path $runDir $StageName
         $env:PC_COMPAT_TELEMETRY_FILE = Join-Path $stageDir 'telemetry.txt'
         $hookLog = Join-Path $stageDir 'hook.txt'
-        $hookEnv = Resolve-TargetEnvironment -EnvMap (Get-OptionalProp $cfg 'env_map' $null) -Values @{ hook_log = $hookLog } -Kind $manifestKind
+        $hookEnv = Resolve-TargetEnvironment -EnvMap (Get-OptionalProp $cfg 'env_map') -Values @{ hook_log = $hookLog }
         foreach ($entry in $hookEnv.GetEnumerator()) {
             Set-Item -Path ("Env:" + $entry.Key) -Value ([string]$entry.Value)
             $envSnapshot[$entry.Key] = [string]$entry.Value

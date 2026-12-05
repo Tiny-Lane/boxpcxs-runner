@@ -1,4 +1,4 @@
-. (Join-Path $PSScriptRoot '..\runner\manifest_env.ps1')
+. (Join-Path $PSScriptRoot '..\runner\manifest.ps1')
 
 $envMap = '{"mode":"TARGET_MODE","api_probe":"TARGET_API_PROBE","present":"TARGET_PRESENT","frames":"TARGET_FRAMES","dispatches":"TARGET_DISPATCHES","hook_log":"TARGET_HOOK_LOG"}' | ConvertFrom-Json
 $values = @{
@@ -10,7 +10,7 @@ $values = @{
     hook_log = 'stage\hook.txt'
     ignored = 'value'
 }
-$mapped = Resolve-TargetEnvironment -EnvMap $envMap -Values $values -Kind 'active_demo'
+$mapped = Resolve-TargetEnvironment -EnvMap $envMap -Values $values
 if ($mapped.Count -ne 6 -or $mapped.TARGET_MODE -ne 'uma-tiled' -or
     $mapped.TARGET_API_PROBE -ne 'none' -or $mapped.TARGET_PRESENT -ne '1' -or
     $mapped.TARGET_FRAMES -ne '120' -or $mapped.TARGET_DISPATCHES -ne '8' -or
@@ -18,7 +18,7 @@ if ($mapped.Count -ne 6 -or $mapped.TARGET_MODE -ne 'uma-tiled' -or
     throw 'Manifest env_map did not map configured values exactly.'
 }
 
-$empty = Resolve-TargetEnvironment -EnvMap $null -Values $values -Kind 'active_demo'
+$empty = Resolve-TargetEnvironment -EnvMap $null -Values $values
 if ($empty.Count -ne 0) {
     throw 'Missing env_map must not inject hardcoded target environment variables.'
 }

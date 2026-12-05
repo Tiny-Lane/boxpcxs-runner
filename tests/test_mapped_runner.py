@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -15,6 +16,13 @@ PWSH = shutil.which("pwsh") or "pwsh"
 
 
 class MappedRunnerTests(unittest.TestCase):
+    def _run(self, manifest: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [PWSH, "-NoProfile", "-File", str(RUNNER_ROOT / "run.ps1"),
+             "-Manifest", str(manifest), *args],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+
     def _create_sample_mapped_workspace(self, tmp: Path) -> tuple[Path, Path, Path]:
         game_dir = tmp / "game"
         bin_dir = tmp / "boxpcxs_bin"
@@ -85,17 +93,7 @@ class MappedRunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             manifest_path, default_pack, preset_pack = self._create_sample_mapped_workspace(Path(td))
 
-            proc = subprocess.run(
-                [
-                    PWSH, "-NoProfile", "-File", str(RUNNER_ROOT / "run.ps1"),
-                    "-Manifest", str(manifest_path),
-                    "-Action", "play",
-                    "-DryRun",
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            proc = self._run(manifest_path, "-Action", "play", "-DryRun")
             self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
             plan = json.loads(proc.stdout)
             self.assertTrue(plan["playable"])
@@ -107,20 +105,9 @@ class MappedRunnerTests(unittest.TestCase):
             self.assertEqual(Path(plan["shader_pack"]).resolve(), default_pack.resolve())
 
             # Preset validation enforces required profile/upscaler and switches shader pack.
-            preset_ok = subprocess.run(
-                [
-                    PWSH, "-NoProfile", "-File", str(RUNNER_ROOT / "run.ps1"),
-                    "-Manifest", str(manifest_path),
-                    "-Action", "launch",
-                    "-ConsoleProfile", "XSS",
-                    "-UpscalerMode", "Off",
-                    "-Preset", "locked_off",
-                    "-NativeHost",
-                    "-DryRun",
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
+            preset_ok = self._run(
+                manifest_path, "-Action", "launch", "-ConsoleProfile", "XSS",
+                "-UpscalerMode", "Off", "-Preset", "locked_off", "-NativeHost", "-DryRun",
             )
             self.assertEqual(preset_ok.returncode, 0, msg=preset_ok.stderr + preset_ok.stdout)
             preset_plan = json.loads(preset_ok.stdout)
@@ -132,42 +119,46 @@ class MappedRunnerTests(unittest.TestCase):
                 (manifest_path.parent / "cache" / "preset-pso").resolve(),
             )
 
-            preset_bad = subprocess.run(
-                [
-                    PWSH, "-NoProfile", "-File", str(RUNNER_ROOT / "run.ps1"),
-                    "-Manifest", str(manifest_path),
-                    "-Action", "launch",
-                    "-ConsoleProfile", "XSX",
-                    "-UpscalerMode", "Off",
-                    "-Preset", "locked_off",
-                    "-DryRun",
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
+            preset_bad = self._run(
+                manifest_path, "-Action", "launch", "-ConsoleProfile", "XSX",
+                "-UpscalerMode", "Off", "-Preset", "locked_off", "-DryRun",
             )
             self.assertNotEqual(preset_bad.returncode, 0)
+            self.assertIn("requires -ConsoleProfile XSS", preset_bad.stderr)
 
     def test_mapped_title_passive_dry_run_builds_mapped_command(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             manifest_path, _, _ = self._create_sample_mapped_workspace(Path(td))
-            proc = subprocess.run(
-                [
-                    PWSH, "-NoProfile", "-File", str(RUNNER_ROOT / "run.ps1"),
-                    "-Manifest", str(manifest_path),
-                    "-Action", "test",
-                    "-NativeHost",
-                    "-Duration", "45",
-                    "-DryRun",
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
+            proc = self._run(
+                manifest_path, "-Action", "test", "-NativeHost", "-Duration", "45", "-DryRun",
             )
             self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
             self.assertIn("launch_mapped.ps1", proc.stdout)
             self.assertIn("-NativeHost", proc.stdout)
             self.assertIn("-TimeoutMs 45000", proc.stdout)
+            self.assertEqual(list((manifest_path.parent / "build").iterdir()), [])
+
+    def test_active_and_precompile_dry_runs_do_not_execute(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            manifest = root / "runner-manifest.json"
+            forbidden = [sys.executable, "-c", "raise SystemExit('dry run executed a build command')"]
+            manifest.write_text(json.dumps({
+                "schema_version": 1,
+                "kind": "active_demo",
+                "build": {"command": forbidden, "materials_command": forbidden},
+                "shaders": {"pack_dir": "cache", "pack_name": "demo.pcshp", "inputs": ["shader.cso"]},
+            }), encoding="utf-8")
+            active = self._run(manifest, "-DryRun", "-Build", "-Translate", "-Frames", "24")
+            self.assertEqual(active.returncode, 0, msg=active.stderr + active.stdout)
+            self.assertEqual(json.loads(active.stdout)["frames"], 24)
+
+            precompile = self._run(manifest, "-Action", "precompile", "-NativeHost", "-DryRun")
+            self.assertEqual(precompile.returncode, 0, msg=precompile.stderr + precompile.stdout)
+            self.assertEqual(json.loads(precompile.stdout)["arguments"],
+                             ["-PackPath", str(root / "cache" / "demo.pcshp"),
+                              "-OutDir", str(root / "cache"), "-NativeHost"])
+            self.assertEqual(list(root.iterdir()), [manifest])
 
 
 if __name__ == "__main__":
