@@ -1,6 +1,7 @@
 """Use ngfx-capture as the mapped runner's native-host diagnostic launcher."""
 
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -68,6 +69,7 @@ def main() -> int:
     status = 1
     summary = "Nsight capture did not produce a file"
     pid = None
+    pid_file = os.environ.get("BOXPCXS_NSIGHT_PID_FILE")
     command = command_for(nsight, host, args.workdir, title, prepared, destination)
     print(subprocess.list2cmdline(command), flush=True)
     with subprocess.Popen(command, env=env, cwd=args.workdir) as capture:
@@ -75,6 +77,9 @@ def main() -> int:
             while capture.poll() is None and time.monotonic() < deadline:
                 if pid is None:
                     pid = next((child.pid for child in hosted_processes(host, prepared, launch_time)), None)
+                    if pid is not None and pid_file:
+                        # Let the resource guard see the hosted process before the first Present.
+                        Path(pid_file).write_text(json.dumps({"pid": pid, "image": str(host)}), encoding="utf-8")
                 time.sleep(0.25)
             if capture.poll() is None:
                 summary = "Nsight capture timed out before reporting a complete file"
