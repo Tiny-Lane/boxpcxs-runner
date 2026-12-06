@@ -835,12 +835,7 @@ try {
     }
     $diagArgs += @($executionExe, $dllPath, $substRoot, $TimeoutMs.ToString(), $report)
     if ($Keys) { $diagArgs += $Keys }
-    if ([IO.Path]::GetExtension($diag) -eq '.py') {
-        # A Python diagnostic receives the same staged paths and runner contract.
-        & python -B $diag @diagArgs
-    } else {
-        & $diag @diagArgs
-    }
+    & $diag @diagArgs
     $result = $LASTEXITCODE
 } finally {
     try {
