@@ -23,6 +23,7 @@ param(
     [switch]$DisableVSync,
     [switch]$DisableXgrShim,
     [switch]$DisableFsrXboxShim,
+    [switch]$KeepTrace,
     [switch]$NoTrace,
     [switch]$NoDebugLayer,
     [switch]$NoDebugger,
@@ -206,6 +207,13 @@ $titleHooksDefault = Resolve-ManifestPath (Get-OptionalProp $mappedCfg 'title_ho
 $configIniDefault = Resolve-ManifestPath (Get-OptionalProp $mappedCfg 'config_ini') $manifestDir
 $defaultShaderPack = Resolve-ManifestPath (Get-OptionalProp $mappedCfg 'default_shader_pack') $manifestDir
 $defaultPsoCacheDir = Resolve-ManifestPath (Get-OptionalProp $mappedCfg 'default_pso_cache_dir') $manifestDir
+$defaultBcpackCacheDir = Resolve-ManifestPath (Get-OptionalProp $mappedCfg 'default_bcpack_cache_dir') $manifestDir
+if (-not $defaultBcpackCacheDir) {
+    $siblingBcpack = [System.IO.Path]::GetFullPath((Join-Path $runnerRoot '..\boxpcxs\cache\bcpack_v3'))
+    if (Test-Path -LiteralPath $siblingBcpack -PathType Container) {
+        $defaultBcpackCacheDir = $siblingBcpack
+    }
+}
 $resolvedPsoCacheDir = if ($presetPsoCacheDir) { $presetPsoCacheDir } else { $defaultPsoCacheDir }
 $fallbackShaderPackName = [string](Get-OptionalProp $mappedCfg 'fallback_shader_pack_name' '')
 if (-not $fallbackShaderPackName -and $defaultShaderPack) {
@@ -337,6 +345,7 @@ if ($DryRun) {
         config_ini        = $configIniDefault
         shader_pack       = $resolvedShaderPack
         pso_cache_dir     = $resolvedPsoCacheDir
+        bcpack_cache_dir  = $defaultBcpackCacheDir
         console_profile   = $ConsoleProfile
         upscaler_mode     = $UpscalerMode
         lock_upscaler_off = $LockUpscalerOff.IsPresent
@@ -674,6 +683,9 @@ try {
     } elseif ($defaultPsoCacheDir) {
         Set-ScopedEnvIfUnset 'PC_COMPAT_D3D12_PSO_CACHE_DIR' $defaultPsoCacheDir
     }
+    if ($defaultBcpackCacheDir) {
+        Set-ScopedEnvIfUnset 'PC_COMPAT_XCRDAPI_BCPACK_CACHE_DIR' $defaultBcpackCacheDir
+    }
     if ($packageId) {
         Set-ScopedEnvIfUnset 'PC_COMPAT_PACKAGE_ID' $packageId
     }
@@ -879,6 +891,67 @@ try {
             }
         }
         foreach ($locked in $locks) { $locked.Dispose() }
+
+        $keepSyncTrace = $KeepTrace.IsPresent -or ([Environment]::GetEnvironmentVariable('PC_COMPAT_KEEP_TRACE', 'Process') -eq '1')
+        if (-not $keepSyncTrace) {
+            $syncPruneRoots = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            foreach ($candidatePath in @($report, $effectiveTelemetryFile)) {
+                if (-not [string]::IsNullOrWhiteSpace($candidatePath)) {
+                    $parentDir = Split-Path -Parent $candidatePath
+                    if ($parentDir -and (Test-Path -LiteralPath $parentDir -PathType Container)) {
+                        [void]$syncPruneRoots.Add($parentDir)
+                        $capSub = Join-Path $parentDir 'capture'
+                        if (Test-Path -LiteralPath $capSub -PathType Container) {
+                            [void]$syncPruneRoots.Add($capSub)
+                        }
+                    }
+                }
+            }
+            $envGbufDir = [Environment]::GetEnvironmentVariable('PC_COMPAT_D3D12_CAPTURE_GBUFFER_DIR', 'Process')
+            if (-not [string]::IsNullOrWhiteSpace($envGbufDir) -and (Test-Path -LiteralPath $envGbufDir -PathType Container)) {
+                [void]$syncPruneRoots.Add($envGbufDir)
+            }
+            foreach ($pruneDir in $syncPruneRoots) {
+                Get-ChildItem -LiteralPath $pruneDir -Filter '*.sync.bin' -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+            }
+        }
+
+        if ($defaultReportDir -and (Test-Path -LiteralPath $defaultReportDir -PathType Container)) {
+            $protectedRunDirs = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            foreach ($pPath in @($report, $effectiveTelemetryFile)) {
+                if (-not [string]::IsNullOrWhiteSpace($pPath)) {
+                    $pDir = Split-Path -Parent $pPath
+                    if ($pDir) { [void]$protectedRunDirs.Add([IO.Path]::GetFullPath($pDir)) }
+                }
+            }
+            if ($work) { [void]$protectedRunDirs.Add([IO.Path]::GetFullPath($work)) }
+
+            $prunableRuns = [Collections.Generic.List[IO.DirectoryInfo]]::new()
+            foreach ($subDir in @(Get-ChildItem -LiteralPath $defaultReportDir -Directory -ErrorAction SilentlyContinue)) {
+                $fullSub = [IO.Path]::GetFullPath($subDir.FullName)
+                if ($protectedRunDirs.Contains($fullSub)) { continue }
+                if ($subDir.Name -in @('obj', 'play_sessions', 'cache', 'work', 'save', 'rt', 'pso', 'mapped_root')) { continue }
+                if ((Test-Path -LiteralPath (Join-Path $fullSub '.baseline') -PathType Leaf) -or
+                    ($subDir.Name -imatch '^(p\d+-|m[0-5]-|.*baseline)')) {
+                    continue
+                }
+                $looksLikeRun = ($subDir.Name -imatch '^(verify[-_]|run[-_]|play[-_]|\d{8}[-_])') -or
+                    (Test-Path -LiteralPath (Join-Path $fullSub 'telemetry.txt') -PathType Leaf) -or
+                    (Test-Path -LiteralPath (Join-Path $fullSub 'report.txt') -PathType Leaf) -or
+                    (Test-Path -LiteralPath (Join-Path $fullSub 'playtest_report.json') -PathType Leaf) -or
+                    (Test-Path -LiteralPath (Join-Path $fullSub 'runtime-manifest.json') -PathType Leaf)
+                if ($looksLikeRun) {
+                    $prunableRuns.Add($subDir)
+                }
+            }
+            if ($prunableRuns.Count -gt 3) {
+                $toDelete = @($prunableRuns | Sort-Object LastWriteTimeUtc -Descending | Select-Object -Skip 3)
+                foreach ($oldDir in $toDelete) {
+                    Remove-Item -LiteralPath $oldDir.FullName -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+
         foreach ($kv in $savedEnv.GetEnumerator()) {
             [Environment]::SetEnvironmentVariable($kv.Key, $kv.Value, 'Process')
         }
