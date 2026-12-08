@@ -986,17 +986,18 @@ int wmain(int argc, wchar_t** argv)
     const size_t totalFailed = failed.load(std::memory_order_relaxed);
     const size_t totalSkipped = skippedDynamic.load(std::memory_order_relaxed);
 
-    std::filesystem::path warmGfxDir = targetPath.parent_path() / L"warm_graphics_v1";
-    std::string warmGfxDirLabel = "warm_graphics_v1";
-    if (const uint64_t packFp = pack.PackFingerprint(); packFp != 0ull) {
-        wchar_t sub[32]{};
-        std::swprintf(sub, std::size(sub), L"pack_%016llx", static_cast<unsigned long long>(packFp));
-        warmGfxDir /= sub;
-        warmGfxDirLabel = "warm_graphics_v1/" + WideToUtf8(sub);
+    WarmGraphicsAudit warmGfx{};
+    std::string warmGfxDirLabel;
+    if (!opts.driverWorker) {
+        if (const uint64_t packFp = pack.PackFingerprint(); packFp != 0ull) {
+            wchar_t sub[32]{};
+            std::swprintf(sub, std::size(sub), L"pack_%016llx", static_cast<unsigned long long>(packFp));
+            const std::filesystem::path warmGfxDir =
+                targetPath.parent_path() / L"warm_graphics_v1" / sub;
+            warmGfxDirLabel = "warm_graphics_v1/" + WideToUtf8(sub);
+            warmGfx = InspectWarmGraphicsRecords(pack, warmGfxDir);
+        }
     }
-
-    const WarmGraphicsAudit warmGfx = opts.driverWorker ? WarmGraphicsAudit{} :
-        InspectWarmGraphicsRecords(pack, warmGfxDir);
 
     uint64_t savedBytes = 0ull;
     bool savedToDisk = false;

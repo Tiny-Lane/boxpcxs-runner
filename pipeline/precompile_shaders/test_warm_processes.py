@@ -230,6 +230,64 @@ class GraphicsWarmDirResolutionTests(unittest.TestCase):
             # Without explicit gpr_source_dir, isolated dst stays empty (no leak).
             self.assertEqual(select_graphics_records(dst, pack_path=pack_new), [])
 
+    def test_unified_no_fingerprint_policy_cold_start_missing_and_omitted_pack(self):
+        with tempfile.TemporaryDirectory() as td:
+            cache = Path(td)
+            root = cache / "warm_graphics_v1"
+            # Cold-start: warm_graphics_v1 does not exist yet.
+            self.assertIsNone(resolve_graphics_warm_dir(cache, None))
+            self.assertEqual(select_graphics_records(cache, pack_path=None), [])
+
+            # Even when unrelated pack_* subdirs, legacy flat *.gpr, AND a
+            # populated warm_graphics_v1/pack_unresolved sentinel dir exist on
+            # disk, omitted/missing/corrupt/zero-fp packs must return None / [].
+            other = root / "pack_deadbeefcafebabe"
+            other.mkdir(parents=True)
+            (other / f"{A}.gpr").write_bytes(b"other")
+            (root / f"{B}.gpr").write_bytes(b"flat")
+            populated_sentinel = root / "pack_unresolved"
+            populated_sentinel.mkdir(parents=True)
+            (populated_sentinel / f"{A}.gpr").write_bytes(b"sentinel")
+            corrupt = cache / "corrupt.pcshp"
+            corrupt.write_bytes(b"NOTAPACK")
+            valid_pack = cache / "valid.pcshp"
+            _write_minimal_pack(valid_pack, sha_byte=0x88)
+            valid_fp = compute_pack_fingerprint(valid_pack)
+            self.assertIsNotNone(valid_fp)
+            valid_dir = root / f"pack_{valid_fp:016x}"
+            valid_dir.mkdir(parents=True)
+            (valid_dir / f"{B}.gpr").write_bytes(b"valid12")
+
+            for candidate in (None, cache / "missing.pcshp", corrupt):
+                with self.subTest(pack_path=candidate):
+                    self.assertIsNone(resolve_graphics_warm_dir(cache, candidate))
+                    self.assertEqual(select_graphics_records(cache, pack_path=candidate), [])
+
+            # Zero-fingerprint pack must also return None / [] (never enumerate sentinel).
+            with mock.patch("warm_processes.compute_pack_fingerprint", return_value=0):
+                self.assertIsNone(resolve_graphics_warm_dir(cache, valid_pack))
+                self.assertEqual(select_graphics_records(cache, pack_path=valid_pack), [])
+
+            # Exact valid fingerprint selects only its own pack_<fp> records.
+            self.assertEqual(resolve_graphics_warm_dir(cache, valid_pack), valid_dir)
+            self.assertEqual(select_graphics_records(cache, pack_path=valid_pack), [(B, 7)])
+
+            # Explicit gpr_source_dir remains supported for offline direct reads.
+            self.assertEqual(select_graphics_records(cache, pack_path=None, gpr_source_dir=other), [(A, 5)])
+            self.assertEqual(select_graphics_records(None, pack_path=None, gpr_source_dir=other), [(A, 5)])
+
+            script = Path(__file__).resolve().parent / "warm_processes.py"
+            proc_omitted = subprocess.run(
+                [sys.executable, str(script), "--list-graphics-targets", "--out-dir", str(cache)],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(proc_omitted.stdout.splitlines(), [])
+            proc_explicit = subprocess.run(
+                [sys.executable, str(script), "--list-graphics-targets", "--gpr-source-dir", str(other)],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(proc_explicit.stdout.splitlines(), [A])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -219,33 +219,28 @@ def run_host_batch(pack, hashes, timeout, jobs, host_exe, graphics_dir=None, gpr
 def resolve_graphics_warm_dir(directory, pack_path=None):
     """Resolve the pack-isolated warm_graphics_v1 directory.
 
-    When pack_path is provided, always resolves the exact pack_<fingerprint>
-    subdir derived from the PCSHPK01 index (returning a non-existent sentinel
-    path if pack_path cannot be fingerprinted so callers never leak into
-    unrelated pack_* directories or flat legacy *.gpr files).
+    Unified no-fingerprint policy: only a readable PCSHPK01 pack with a
+    non-zero fingerprint resolves to warm_graphics_v1/pack_<fingerprint>.
+    Missing, unreadable, omitted, or zero-fingerprint packs return None so
+    callers never guess across pack_* directories, scan legacy flat *.gpr
+    files, or enumerate a populated sentinel directory. Offline direct
+    directory consumers pass --gpr-source-dir explicitly.
     """
-    root = Path(directory) / "warm_graphics_v1"
-    if pack_path is not None:
-        pack_file = Path(pack_path)
-        fp = compute_pack_fingerprint(pack_file)
-        if fp is not None:
-            return root / f"pack_{fp:016x}"
-        return root / "pack_unresolved"
-    if root.is_dir():
-        pack_dirs = sorted(
-            (p for p in root.glob("pack_*") if p.is_dir()),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        if pack_dirs:
-            return pack_dirs[0]
-    return root
+    if directory is None or pack_path is None:
+        return None
+    fp = compute_pack_fingerprint(Path(pack_path))
+    if not fp:
+        return None
+    return Path(directory) / "warm_graphics_v1" / f"pack_{fp:016x}"
 
 
 def select_graphics_records(directory, start=0, limit=None, pack_path=None, gpr_source_dir=None):
     """Select exact content-addressed native state records, not shader pairs."""
-    warm_dir = Path(gpr_source_dir) if gpr_source_dir is not None else resolve_graphics_warm_dir(directory, pack_path)
-    if not warm_dir.is_dir():
+    if gpr_source_dir is not None:
+        warm_dir = Path(gpr_source_dir)
+    else:
+        warm_dir = resolve_graphics_warm_dir(directory, pack_path)
+    if warm_dir is None or not warm_dir.is_dir():
         return []
     records = sorted((p.stem, p.stat().st_size)
                      for p in warm_dir.glob("*.gpr")
