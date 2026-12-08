@@ -20,6 +20,38 @@ from passive.playtest import main as playtest_main
 
 
 class TelemetryReportTests(unittest.TestCase):
+    def test_device_failure_sidecars_preserve_crash_and_reclassify_timeout(self):
+        marker = (
+            "[pc_compat][device_removed] op=QueueDependency hr=0x887A0005 "
+            "reason=0x887A0006(DXGI_ERROR_DEVICE_HUNG)"
+        )
+        for source in ("device_removed_trap.txt", "telemetry.txt.device_fail.txt", "telemetry.txt"):
+            for process, status in (
+                ("PROCESS_EXIT code=0x80000003 (2147483651)\nSUMMARY exit 2147483651\n", "crashed"),
+                ("[TIMEOUT]\n", "gpu_device_failure"),
+            ):
+                with self.subTest(source=source, status=status), tempfile.TemporaryDirectory() as tmp:
+                    verify_dir = Path(tmp)
+                    (verify_dir / "report.txt").write_text(process, encoding="utf-8")
+                    (verify_dir / source).write_text(marker + "\n", encoding="utf-8")
+                    meta = analyze_verify_dir(verify_dir, write_report=False)["meta"]
+                    self.assertEqual(meta["exit_status"], status)
+                    self.assertEqual(meta["gpu_device_failure"], marker)
+
+    def test_device_failure_requires_exact_runtime_marker_and_failure_code(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            verify_dir = Path(tmp)
+            (verify_dir / "report.txt").write_text("[TIMEOUT]\n", encoding="utf-8")
+            (verify_dir / "device_removed_trap.txt").write_text(
+                "[pc_compat][queue_diag] hr=0x887A0006\n"
+                "[pc_compat][device_removed] op=Probe hr=0x00000000 reason=0x00000000\n"
+                "[pc_compat][device_fail] method=Probe hr=0x80070057 devRemoved=0x00000000\n",
+                encoding="utf-8",
+            )
+            meta = analyze_verify_dir(verify_dir, write_report=False)["meta"]
+            self.assertEqual(meta["exit_status"], "timeout_ok")
+            self.assertIsNone(meta["gpu_device_failure"])
+
     def test_analyze_only_does_not_write_into_source_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
             verify_dir = Path(tmp)

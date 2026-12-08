@@ -1519,16 +1519,25 @@ def analyze_verify_dir(
     launcher_log_text = _read_text_if_exists(launcher_log_path)
 
     report_info = parse_report_text(report_text)
-    device_failure_text = _read_text_if_exists(telemetry_path.with_suffix(".txt.device_fail.txt"))
+    device_failure_marker = re.compile(
+        r"^\[pc_compat\]\[(device_removed|device_fail|exec_device_removed_trap)\]\s"
+    )
+    device_failure_hr = re.compile(
+        r"(?:^|\s)(?:devRemoved|removedReason|submitHr|hr|reason)=0x887a00(?:0[567]|20)\b",
+        re.IGNORECASE,
+    )
     device_failure_line = next(
         (
-            line for line in device_failure_text.splitlines()
-            if line.startswith(("[pc_compat][device_fail]", "[pc_compat][exec_device_removed_trap]"))
-            and re.search(
-                r"\b(?:devRemoved|removedReason|submitHr|hr)=0x887a00(?:0[567]|20)\b",
-                line,
-                re.IGNORECASE,
+            line
+            for source in (
+                _read_text_if_exists(verify_dir / "device_removed_trap.txt"),
+                _read_text_if_exists(telemetry_path.with_suffix(".txt.device_fail.txt")),
+                telemetry_text,
+                str(report_info.get("embedded_telemetry") or ""),
             )
+            for raw_line in source.splitlines()
+            if device_failure_marker.match(line := raw_line.strip())
+            and device_failure_hr.search(line)
         ),
         None,
     )
