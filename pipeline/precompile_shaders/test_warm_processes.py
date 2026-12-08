@@ -169,7 +169,7 @@ class GraphicsWarmDirResolutionTests(unittest.TestCase):
             # Synthetic non-existent pack path also must not leak another pack's dir.
             self.assertEqual(select_graphics_records(cache, pack_path=cache / "missing.pcshp"), [])
 
-    def test_active_pointer_and_legacy_flat_fallback(self):
+    def test_ignores_legacy_active_pointer_and_flat_gpr_files(self):
         with tempfile.TemporaryDirectory() as td:
             cache = Path(td)
             root = cache / "warm_graphics_v1"
@@ -178,15 +178,19 @@ class GraphicsWarmDirResolutionTests(unittest.TestCase):
             (sub / f"{A}.gpr").write_bytes(b"active")
             (root / "synthetic.pcshp.active").write_text("pack_1234567890abcdef\n", encoding="ascii")
 
+            # Unreadable/synthetic pack path must not use legacy .active pointers.
             self.assertEqual(
                 select_graphics_records(cache, pack_path=cache / "synthetic.pcshp"),
-                [(A, 6)],
+                [],
             )
-            # Legacy flat .gpr works when pack_<fp> subdir does not yet exist.
+            # Legacy flat .gpr files must be ignored when pack_<fp> does not exist.
             pack_c = cache / "shaders_c.pcshp"
             _write_minimal_pack(pack_c, sha_byte=0x44)
+            fp_c = compute_pack_fingerprint(pack_c)
+            self.assertIsNotNone(fp_c)
             (root / f"{B}.gpr").write_bytes(b"flat")
-            self.assertEqual(select_graphics_records(cache, pack_path=pack_c), [(B, 4)])
+            self.assertEqual(resolve_graphics_warm_dir(cache, pack_c), root / f"pack_{fp_c:016x}")
+            self.assertEqual(select_graphics_records(cache, pack_path=pack_c), [])
 
     def test_list_graphics_targets_cli(self):
         with tempfile.TemporaryDirectory() as td:

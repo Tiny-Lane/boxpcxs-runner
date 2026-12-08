@@ -219,33 +219,19 @@ def run_host_batch(pack, hashes, timeout, jobs, host_exe, graphics_dir=None, gpr
 def resolve_graphics_warm_dir(directory, pack_path=None):
     """Resolve the pack-isolated warm_graphics_v1 directory.
 
-    When pack_path is provided, prefers the exact pack_<fingerprint> subdir
-    derived from the PCSHPK01 index (or <packName>.active if pack_path is not a
-    readable pack file), falling back only to legacy flat warm_graphics_v1/*.gpr
-    and never crossing into an unrelated pack_* directory by mtime.
+    When pack_path is provided, always resolves the exact pack_<fingerprint>
+    subdir derived from the PCSHPK01 index (returning a non-existent sentinel
+    path if pack_path cannot be fingerprinted so callers never leak into
+    unrelated pack_* directories or flat legacy *.gpr files).
     """
     root = Path(directory) / "warm_graphics_v1"
     if pack_path is not None:
         pack_file = Path(pack_path)
         fp = compute_pack_fingerprint(pack_file)
         if fp is not None:
-            exact = root / f"pack_{fp:016x}"
-            if exact.is_dir():
-                return exact
-            if root.is_dir() and any(root.glob("*.gpr")):
-                return root
-            return exact
-        ptr = root / f"{pack_file.name}.active"
-        if ptr.is_file():
-            sub_lines = ptr.read_text(encoding="utf-8", errors="replace").strip().splitlines()
-            if sub_lines:
-                sub = sub_lines[0].strip()
-                if sub and Path(sub).name == sub and sub not in (".", ".."):
-                    candidate = root / sub
-                    if candidate.is_dir():
-                        return candidate
-        return root
-    if root.is_dir() and not any(root.glob("*.gpr")):
+            return root / f"pack_{fp:016x}"
+        return root / "pack_unresolved"
+    if root.is_dir():
         pack_dirs = sorted(
             (p for p in root.glob("pack_*") if p.is_dir()),
             key=lambda p: p.stat().st_mtime,

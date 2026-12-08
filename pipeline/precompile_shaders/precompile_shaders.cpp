@@ -987,14 +987,12 @@ int wmain(int argc, wchar_t** argv)
     const size_t totalSkipped = skippedDynamic.load(std::memory_order_relaxed);
 
     std::filesystem::path warmGfxDir = targetPath.parent_path() / L"warm_graphics_v1";
+    std::string warmGfxDirLabel = "warm_graphics_v1";
     if (const uint64_t packFp = pack.PackFingerprint(); packFp != 0ull) {
         wchar_t sub[32]{};
         std::swprintf(sub, std::size(sub), L"pack_%016llx", static_cast<unsigned long long>(packFp));
-        const auto packWarmDir = warmGfxDir / sub;
-        std::error_code dirEc;
-        if (std::filesystem::is_directory(packWarmDir, dirEc)) {
-            warmGfxDir = packWarmDir;
-        }
+        warmGfxDir /= sub;
+        warmGfxDirLabel = "warm_graphics_v1/" + WideToUtf8(sub);
     }
 
     const WarmGraphicsAudit warmGfx = opts.driverWorker ? WarmGraphicsAudit{} :
@@ -1055,8 +1053,9 @@ int wmain(int argc, wchar_t** argv)
     }
     if (warmGfx.dirPresent && !opts.quiet) {
         std::printf(
-            "WarmGfx: dir=warm_graphics_v1 total=%zu valid=%zu invalid=%zu (vs=%zu, mesh=%zu) non_static_sampler=%zu "
+            "WarmGfx: dir=%s total=%zu valid=%zu invalid=%zu (vs=%zu, mesh=%zu) non_static_sampler=%zu "
             "static_sampler=%zu missing_in_pack=%zu\n",
+            warmGfxDirLabel.c_str(),
             warmGfx.totalRecords,
             warmGfx.validRecords,
             warmGfx.invalidRecords,
