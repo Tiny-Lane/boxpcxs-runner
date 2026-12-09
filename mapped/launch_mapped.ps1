@@ -208,12 +208,6 @@ $configIniDefault = Resolve-ManifestPath (Get-OptionalProp $mappedCfg 'config_in
 $defaultShaderPack = Resolve-ManifestPath (Get-OptionalProp $mappedCfg 'default_shader_pack') $manifestDir
 $defaultPsoCacheDir = Resolve-ManifestPath (Get-OptionalProp $mappedCfg 'default_pso_cache_dir') $manifestDir
 $defaultBcpackCacheDir = Resolve-ManifestPath (Get-OptionalProp $mappedCfg 'default_bcpack_cache_dir') $manifestDir
-if (-not $defaultBcpackCacheDir) {
-    $siblingBcpack = [System.IO.Path]::GetFullPath((Join-Path $runnerRoot '..\boxpcxs\cache\bcpack_v3'))
-    if (Test-Path -LiteralPath $siblingBcpack -PathType Container) {
-        $defaultBcpackCacheDir = $siblingBcpack
-    }
-}
 $resolvedPsoCacheDir = if ($presetPsoCacheDir) { $presetPsoCacheDir } else { $defaultPsoCacheDir }
 $fallbackShaderPackName = [string](Get-OptionalProp $mappedCfg 'fallback_shader_pack_name' '')
 if (-not $fallbackShaderPackName -and $defaultShaderPack) {
@@ -345,7 +339,9 @@ if ($DryRun) {
         config_ini        = $configIniDefault
         shader_pack       = $resolvedShaderPack
         pso_cache_dir     = $resolvedPsoCacheDir
-        bcpack_cache_dir  = $defaultBcpackCacheDir
+        bcpack_cache_dir  = if ($env:PC_COMPAT_XCRDAPI_BCPACK_CACHE_DIR) {
+            $env:PC_COMPAT_XCRDAPI_BCPACK_CACHE_DIR
+        } else { $defaultBcpackCacheDir }
         console_profile   = $ConsoleProfile
         upscaler_mode     = $UpscalerMode
         lock_upscaler_off = $LockUpscalerOff.IsPresent

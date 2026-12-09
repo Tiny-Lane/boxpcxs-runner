@@ -38,6 +38,7 @@
         "default_shader_pack": { "type": "string" },
         "fallback_shader_pack_name": { "type": "string" },
         "default_pso_cache_dir": { "type": "string" },
+        "default_bcpack_cache_dir": { "type": "string" },
         "work_dir": { "type": "string" },
         "work_override_root": { "type": "string" },
         "report_dir": { "type": "string" },
