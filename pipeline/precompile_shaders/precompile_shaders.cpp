@@ -933,17 +933,17 @@ int wmain(int argc, wchar_t** argv)
 
             tsc::UnifiedComputeBuildOptions buildOpts{};
             buildOpts.inspectOnly = opts.inspectOnly;
-            buildOpts.driverWarmOnly = driverWarmOnly || opts.driverWorker;
+            const bool buildDriverWarmOnly = driverWarmOnly || opts.driverWorker;
             buildOpts.allowStaticSamplerDiskCache = storeStaticSamplersInPsolib;
             buildOpts.recordSlowHistory = false;
 
             tsc::UnifiedComputeBuildResult buildRes{};
             const HRESULT buildHr = tsc::BuildComputePsoUnified(
                 device1.Get(), pack, entry, library.get(), buildOpts, buildRes);
-            if (buildRes.loadedFromCache) {
+            if (buildRes.outcome == tsc::UnifiedComputeBuildOutcome::Cached) {
                 reportTarget("cached");
                 cached.fetch_add(1u, std::memory_order_relaxed);
-            } else if (buildRes.missingInInspect) {
+            } else if (buildRes.outcome == tsc::UnifiedComputeBuildOutcome::MissingInspect) {
                 missing.fetch_add(1u, std::memory_order_relaxed);
             } else if (FAILED(buildHr) || !buildRes.pipeline) {
                 reportTarget("failed");
@@ -951,13 +951,13 @@ int wmain(int argc, wchar_t** argv)
                 if (failCount <= 8u) {
                     const std::lock_guard<std::mutex> lock(logMutex);
                     std::fprintf(stderr, "Warn: BuildComputePsoUnified failed for %s (hr=0x%08lX)\n",
-                                 WideToUtf8(buildRes.cacheKey).c_str(), static_cast<unsigned long>(buildHr));
+                                 gwarm::Hex(entry.sourceSha256).c_str(), static_cast<unsigned long>(buildHr));
                 }
-            } else if (buildOpts.driverWarmOnly) {
+            } else if (buildDriverWarmOnly) {
                 reportTarget("warmed");
                 // Intentionally do not store into .psolib when driver-warming only.
                 driverWarmed.fetch_add(1u, std::memory_order_relaxed);
-            } else if (buildRes.storedToLibrary) {
+            } else if (buildRes.outcome == tsc::UnifiedComputeBuildOutcome::CompiledStored) {
                 compiled.fetch_add(1u, std::memory_order_relaxed);
             } else {
                 // Already stored in library by a racing worker or pre-existing key.
