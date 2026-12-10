@@ -902,16 +902,31 @@ struct SessionStop {
     bool GraceExpired(DWORD processId, std::wostream& log) {
         if (!deadline) {
             if (!Pending()) return false;
-            deadline = GetTickCount64() + 3000;
+            // A title can still be processing a long render frame when the
+            // close request arrives. Keep pumping debug events during teardown.
+            constexpr ULONGLONG kWindowCloseGraceMs = 15000;
+            deadline = GetTickCount64() + kWindowCloseGraceMs;
             log << L"PROCESS_STOP_REQUESTED\n";
+            struct CloseWindows {
+                DWORD owner;
+                unsigned posted{};
+                unsigned failed{};
+            } request{processId};
             EnumWindows([](HWND hwnd, LPARAM owner) -> BOOL {
+                auto& request = *reinterpret_cast<CloseWindows*>(owner);
                 DWORD pid{};
                 GetWindowThreadProcessId(hwnd, &pid);
-                if (pid == static_cast<DWORD>(owner) && IsWindowVisible(hwnd)) {
-                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                if (pid == request.owner && IsWindowVisible(hwnd)) {
+                    if (PostMessageW(hwnd, WM_CLOSE, 0, 0)) {
+                        ++request.posted;
+                    } else {
+                        ++request.failed;
+                    }
                 }
                 return TRUE;
-            }, static_cast<LPARAM>(processId));
+            }, reinterpret_cast<LPARAM>(&request));
+            log << L"PROCESS_CLOSE_POST posted=" << std::dec << request.posted
+                << L" failed=" << request.failed << L" grace_ms=" << kWindowCloseGraceMs << L'\n';
         }
         return GetTickCount64() >= deadline;
     }
