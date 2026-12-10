@@ -5,70 +5,46 @@ import concurrent.futures
 import os
 import math
 from pathlib import Path
-import struct
 import subprocess
 import tempfile
 import time
 
-_FNV1A64_OFFSET = 14695981039346656037
-_FNV1A64_PRIME = 1099511628211
-_FNV1A64_MASK = (1 << 64) - 1
-_PACK_HEADER_BYTES = 48
-_PACK_INDEX_ENTRY_BYTES = 68
-_PACK_FORMAT_VERSION = 1
+def is_sha256(value):
+    return len(value) == 64 and all(c in "0123456789abcdef" for c in value)
 
 
-def _fnv1a64_update(seed, data):
-    h = seed
-    for b in data:
-        h = ((h ^ b) * _FNV1A64_PRIME) & _FNV1A64_MASK
-    return h
+def load_pack_plan(host, pack, timeout):
+    """Ask the runtime to enumerate its validated pack index without creating a device."""
+    with tempfile.TemporaryDirectory(prefix="boxpcxs-warm-list-") as directory:
+        report = Path(directory) / "pack.txt"
+        subprocess.run([str(host.resolve()), "warm-list", str(pack.resolve()), str(report)],
+                       cwd=host.resolve().parent, check=True, timeout=timeout)
+        with report.open(encoding="ascii") as stream:
+            label, fingerprint = stream.readline().split()
+            fingerprint = int(fingerprint)
+            if label != "PACK_FINGERPRINT" or not 0 < fingerprint < (1 << 64):
+                raise ValueError("invalid prewarm pack fingerprint")
+            targets = {}
+            for line in stream:
+                label, sha, size, samplers = line.split()
+                size = int(size)
+                if (label != "TARGET" or not is_sha256(sha) or sha in targets or
+                        size <= 0 or samplers not in {"0", "1"}):
+                    raise ValueError(f"invalid prewarm pack target: {line.rstrip()}")
+                targets[sha] = (size, samplers == "1")
+    return fingerprint, targets
 
 
-def compute_pack_fingerprint(pack_path):
-    """Compute the exact PackCache::PackFingerprint() for a PCSHPK01 file."""
-    path = Path(pack_path)
-    if not path.is_file():
+def parse_result_line(line):
+    fields = line.split()
+    if not fields or fields[0] != "RESULT":
         return None
-    try:
-        total_bytes = path.stat().st_size
-        if total_bytes < _PACK_HEADER_BYTES:
-            return None
-        with path.open("rb") as f:
-            hdr_bytes = f.read(_PACK_HEADER_BYTES)
-            if len(hdr_bytes) != _PACK_HEADER_BYTES or hdr_bytes[:8] != b"PCSHPK01":
-                return None
-            version, entry_count, target_flags, view_heap_limit, raw_views_base = struct.unpack_from(
-                "<5I", hdr_bytes, 8
-            )
-            index_offset, payload_offset = struct.unpack_from("<2Q", hdr_bytes, 32)
-            if version != _PACK_FORMAT_VERSION or entry_count == 0 or entry_count > 250000:
-                return None
-            index_bytes = entry_count * _PACK_INDEX_ENTRY_BYTES
-            if (index_offset < _PACK_HEADER_BYTES or index_offset > total_bytes or
-                    index_bytes > total_bytes - index_offset or payload_offset > total_bytes or
-                    payload_offset < index_offset + index_bytes):
-                return None
-            f.seek(index_offset)
-            raw_idx = f.read(index_bytes)
-            if len(raw_idx) != index_bytes:
-                return None
-    except OSError:
-        return None
-
-    # Matches boxpcxs PackHeader layout (<5I4x2Q = 40 bytes) + totalBytes (<Q) + per-entry fields.
-    fp = _FNV1A64_OFFSET
-    fp = _fnv1a64_update(fp, struct.pack(
-        "<5I4x2Q", version, entry_count, target_flags, view_heap_limit, raw_views_base,
-        index_offset, payload_offset,
-    ))
-    fp = _fnv1a64_update(fp, struct.pack("<Q", total_bytes))
-    mv = memoryview(raw_idx)
-    for i in range(entry_count):
-        base = i * _PACK_INDEX_ENTRY_BYTES
-        fp = _fnv1a64_update(fp, mv[base:base + 32])
-        fp = _fnv1a64_update(fp, mv[base + 48:base + 68])
-    return fp if fp else 1
+    if len(fields) != 4 or fields[2] not in ("cached", "warmed", "failed"):
+        raise ValueError("invalid RESULT line")
+    ms = float(fields[3])
+    if not math.isfinite(ms) or ms < 0:
+        raise ValueError("invalid RESULT timing")
+    return fields[1], (fields[2], ms)
 
 
 def parse_results(raw, hashes):
@@ -82,23 +58,20 @@ def parse_results(raw, hashes):
         return {}
     results = {}
     for line in raw.splitlines():
-        fields = line.split()
-        if not fields or fields[0] != "RESULT":
-            continue
-        if (len(fields) != 4 or fields[1] not in expected or
-                fields[1] in results or fields[2] not in ("cached", "warmed", "failed")):
-            return {}
         try:
-            ms = float(fields[3])
+            parsed = parse_result_line(line)
         except ValueError:
             return {}
-        if not math.isfinite(ms) or ms < 0:
+        if parsed is None:
+            continue
+        sha, outcome = parsed
+        if sha not in expected or sha in results:
             return {}
-        results[fields[1]] = (fields[2], ms)
+        results[sha] = outcome
     return results if set(results) == expected else {}
 
 
-def parse_host_results(raw, hashes, returncode):
+def parse_host_results(raw, hashes, returncode, persist_library=False):
     # Completion is a child-process contract, not merely the presence of a
     # final string. A crashed/partially reported batch must be retried.
     if returncode != 0:
@@ -120,7 +93,8 @@ def parse_host_results(raw, hashes, returncode):
     if any(line.startswith(("HOST_BEGIN", "HOST_END")) for line in lines[1:-1]):
         return {}
     results = parse_results("\n".join(lines[1:-1]), hashes)
-    return results if all(state == "warmed" for state, _ in results.values()) else {}
+    accepted = {"cached", "warmed"} if persist_library else {"warmed"}
+    return results if all(state in accepted for state, _ in results.values()) else {}
 
 
 def run_batch(exe, common, hashes, timeout):
@@ -171,7 +145,48 @@ def run_batch(exe, common, hashes, timeout):
     return results, cpu
 
 
-def run_host_batch(pack, hashes, timeout, jobs, host_exe, graphics_dir=None, gpr_source_dir=None):
+def wait_for_persistent_host(cmd, cwd, env, timeout, report, progress):
+    """Stream flushed report rows without re-opening the PSO library for every batch."""
+    diagnostics = report.with_suffix(".log")
+    offset = 0
+    deadline = time.monotonic() + timeout
+    with diagnostics.open("wb") as log, subprocess.Popen(
+            cmd, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT) as child:
+        while True:
+            if report.is_file():
+                with report.open("rb") as stream:
+                    stream.seek(offset)
+                    while line := stream.readline():
+                        if not line.endswith(b"\n"):
+                            break
+                        offset += len(line)
+                        try:
+                            parsed = parse_result_line(line.decode("ascii"))
+                        except ValueError:
+                            # Ignore malformed progress. The complete report still fails validation.
+                            continue
+                        if parsed is not None:
+                            progress(*parsed)
+            if child.poll() is not None:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                child.kill()
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            try:
+                child.wait(timeout=min(0.25, remaining))
+            except subprocess.TimeoutExpired:
+                pass
+    # The complete result is validated separately, including rows written
+    # after the final polling read and the process exit/SHUTDOWN marker.
+    with diagnostics.open("rb") as log:
+        log.seek(max(0, diagnostics.stat().st_size - 2200))
+        tail = log.read().decode("utf-8", errors="replace")
+    return subprocess.CompletedProcess(cmd, child.returncode, tail, "")
+
+
+def run_host_batch(pack, hashes, timeout, jobs, host_exe, graphics_dir=None, gpr_source_dir=None,
+                   *, cache_dir=None, persist_library=False, progress=None):
     """Run the shared runtime compiler in an isolated BoxPCXS host process."""
     if host_exe is None:
         raise ValueError("host_exe is required for a host batch")
@@ -181,42 +196,50 @@ def run_host_batch(pack, hashes, timeout, jobs, host_exe, graphics_dir=None, gpr
         manifest = root / "targets.txt"
         manifest.write_text("\n".join(hashes) + "\n", encoding="ascii")
         env = os.environ.copy()
-        # Keep isolated driver-cache workers from opening or writing the shared
-        # single-writer .psolib even if the caller shell exported this opt-in.
-        env.pop("PC_COMPAT_D3D12_HOST_PREWARM_PSOLIB", None)
+        # Many independent children may warm the driver cache. Only a serial
+        # controller may write the shared library, and it must request that mode.
+        if persist_library:
+            env["PC_COMPAT_D3D12_HOST_PREWARM_PSOLIB"] = "1"
+        else:
+            env.pop("PC_COMPAT_D3D12_HOST_PREWARM_PSOLIB", None)
         env["PC_COMPAT_D3D12_ASYNC_PSO_WORKERS"] = str(jobs)
-        env.pop("PC_COMPAT_D3D12_HOST_PREWARM_MANIFEST", None)
         env.pop("PC_COMPAT_D3D12_HOST_PREWARM_GPR_SOURCE_DIR", None)
         env.pop("PC_COMPAT_D3D12_HOST_PREWARM_REKEY", None)
         mode = "warm-gfx" if graphics_dir is not None else "warm"
         if graphics_dir is not None:
-            env["PC_COMPAT_D3D12_PSO_CACHE_DIR"] = str(graphics_dir.resolve())
+            cache_dir = graphics_dir
+        if cache_dir is not None:
+            env["PC_COMPAT_D3D12_PSO_CACHE_DIR"] = str(cache_dir.resolve())
         if gpr_source_dir is not None:
             env["PC_COMPAT_D3D12_HOST_PREWARM_GPR_SOURCE_DIR"] = str(gpr_source_dir.resolve())
             env["PC_COMPAT_D3D12_HOST_PREWARM_REKEY"] = "1"
         cmd = [str(host_exe.resolve()), mode, str(pack.resolve()), str(manifest)]
         print(f"HOST_START targets={len(hashes)} jobs={jobs} "
               "mode=boxpcxs-host", flush=True)
+        output = manifest.with_suffix(".txt.result")
         try:
-            child = subprocess.run(cmd, cwd=host_exe.resolve().parent, env=env, capture_output=True,
-                                   text=True, errors="replace", timeout=timeout)
+            if progress is None:
+                child = subprocess.run(cmd, cwd=host_exe.resolve().parent, env=env, capture_output=True,
+                                       text=True, errors="replace", timeout=timeout)
+            else:
+                child = wait_for_persistent_host(cmd, host_exe.resolve().parent, env, timeout, output, progress)
         except subprocess.TimeoutExpired:
             print("HOST_END timeout; no successful persistence assumed", flush=True)
             return {}, None
-        output = manifest.with_suffix(".txt.result")
         raw = output.read_text(encoding="ascii", errors="replace") if output.is_file() else ""
-        results = parse_host_results(raw, hashes, child.returncode)
+        results = parse_host_results(raw, hashes, child.returncode, persist_library)
         complete = bool(results)
         print(f"HOST_END exit={child.returncode} complete={complete} "
               f"results={len(results)}/{len(hashes)} wall={time.monotonic()-started:.2f}s", flush=True)
-        print(raw, end="", flush=True)
+        if not persist_library or not complete:
+            print(raw[-6000:] if persist_library else raw, end="", flush=True)
         if not complete:
             print((child.stdout + child.stderr)[-2200:], flush=True)
             return {}, None
         return results, None
 
 
-def resolve_graphics_warm_dir(directory, pack_path=None):
+def resolve_graphics_warm_dir(directory, fingerprint=None):
     """Resolve the pack-isolated warm_graphics_v1 directory.
 
     Unified no-fingerprint policy: only a readable PCSHPK01 pack with a
@@ -226,25 +249,22 @@ def resolve_graphics_warm_dir(directory, pack_path=None):
     files, or enumerate a populated sentinel directory. Offline direct
     directory consumers pass --gpr-source-dir explicitly.
     """
-    if directory is None or pack_path is None:
+    if directory is None or not fingerprint:
         return None
-    fp = compute_pack_fingerprint(Path(pack_path))
-    if not fp:
-        return None
-    return Path(directory) / "warm_graphics_v1" / f"pack_{fp:016x}"
+    return Path(directory) / "warm_graphics_v1" / f"pack_{fingerprint:016x}"
 
 
-def select_graphics_records(directory, start=0, limit=None, pack_path=None, gpr_source_dir=None):
+def select_graphics_records(directory, start=0, limit=None, fingerprint=None, gpr_source_dir=None):
     """Select exact content-addressed native state records, not shader pairs."""
     if gpr_source_dir is not None:
         warm_dir = Path(gpr_source_dir)
     else:
-        warm_dir = resolve_graphics_warm_dir(directory, pack_path)
+        warm_dir = resolve_graphics_warm_dir(directory, fingerprint)
     if warm_dir is None or not warm_dir.is_dir():
         return []
     records = sorted((p.stem, p.stat().st_size)
                      for p in warm_dir.glob("*.gpr")
-                     if len(p.stem) == 64 and all(c in "0123456789abcdef" for c in p.stem))
+                     if is_sha256(p.stem) and p.is_file())
     return records[start:] if limit is None else records[start:start + limit]
 
 
@@ -265,35 +285,49 @@ def main():
     parser.add_argument("--static-only", action="store_true")
     parser.add_argument("--host-exe", type=Path,
                         help="Use boxpcxs-host.exe for isolated prewarm workers")
-    parser.add_argument("--host-jobs", type=int, default=6)
+    parser.add_argument("--host-jobs", type=int)
+    parser.add_argument("--persist-library", action="store_true",
+                        help="Allow one native child at a time to update the shared PSO library")
+    parser.add_argument("--skip-missing-graphics", action="store_true",
+                        help="Accept a cache with no captured Graphics records yet")
     parser.add_argument("--start-index", type=int, default=0)
     parser.add_argument("--limit", type=int)
     parser.add_argument("--max-record-bytes", type=int)
     # CPU concurrency is configurable independently of native worker threads.
-    parser.add_argument("--processes", type=int, default=min(6, max(1, (os.cpu_count() or 2) * 2 // 3)))
+    parser.add_argument("--processes", type=int, default=4)
     parser.add_argument("--batch-size", type=int, default=40)
     parser.add_argument("--timeout", type=float, default=180)
     args = parser.parse_args()
+    cache_dir = args.out_dir or (
+        Path(os.environ["PC_COMPAT_D3D12_PSO_CACHE_DIR"])
+        if os.environ.get("PC_COMPAT_D3D12_PSO_CACHE_DIR")
+        else (args.pack.resolve().parent if args.pack is not None else None)
+    )
     if args.list_graphics_targets:
         if args.start_index < 0 or (args.limit is not None and args.limit <= 0):
             parser.error("invalid target window")
-        graphics_dir = args.out_dir or (
-            Path(os.environ["PC_COMPAT_D3D12_PSO_CACHE_DIR"])
-            if os.environ.get("PC_COMPAT_D3D12_PSO_CACHE_DIR")
-            else (args.pack.resolve().parent if args.pack is not None else None)
-        )
-        if graphics_dir is None and args.gpr_source_dir is None:
+        if cache_dir is None and args.gpr_source_dir is None:
             parser.error("--list-graphics-targets requires --out-dir, --pack, --gpr-source-dir, or PC_COMPAT_D3D12_PSO_CACHE_DIR")
-        for sha, _ in select_graphics_records(graphics_dir, args.start_index, args.limit, args.pack, args.gpr_source_dir):
+        fingerprint = None
+        if args.pack is not None and args.gpr_source_dir is None:
+            if not args.host_exe:
+                parser.error("--pack with --list-graphics-targets requires --host-exe")
+            fingerprint, _ = load_pack_plan(args.host_exe, args.pack, args.timeout)
+        for sha, _ in select_graphics_records(cache_dir, args.start_index, args.limit, fingerprint, args.gpr_source_dir):
             print(sha)
         return 0
     if not (1 <= args.processes <= 64 and 1 <= args.batch_size <= 100 and args.timeout > 0):
         parser.error("invalid processes, batch size, or timeout")
     hosted = args.host_exe is not None
+    host_jobs = args.host_jobs if args.host_jobs is not None else max(1, 8 // args.processes)
     if hosted and (args.batch_size > 40 or args.pack is None or args.warp or
-                   args.adapter is not None or not 1 <= args.host_jobs <= 16):
-        parser.error("hosted workers need --pack, batch-size <=40, host-jobs 1..16 "
+                   args.adapter is not None or not 1 <= host_jobs <= 8):
+        parser.error("hosted workers need --pack, batch-size <=40, host-jobs 1..8 "
                      "and default adapter selection")
+    if (host_jobs if hosted else 1) * args.processes > 8:
+        parser.error("combined PSO worker count must be at most 8")
+    if args.persist_library and (not hosted or args.processes != 1):
+        parser.error("--persist-library requires a single native host process")
     if args.host_exe and not args.host_exe.is_file():
         parser.error("host executable does not exist")
     if args.gpr_source_dir is not None and not args.graphics:
@@ -303,7 +337,7 @@ def main():
     if args.graphics:
         if not args.host_exe or args.known_compute or args.static_only or args.max_record_bytes is not None:
             parser.error("graphics replay requires --host-exe and no compute target filters")
-    elif not args.exe or not args.exe.is_file():
+    elif not hosted and (not args.exe or not args.exe.is_file()):
         parser.error("compute target selection requires --exe")
     if args.start_index < 0 or (args.limit is not None and args.limit <= 0):
         parser.error("invalid target window")
@@ -315,11 +349,33 @@ def main():
     if args.warp:
         common += ["--warp"]
     graphics_dir = None
+    if hosted and args.gpr_source_dir is None:
+        fingerprint, pack_targets = load_pack_plan(args.host_exe, args.pack, args.timeout)
+    else:
+        fingerprint, pack_targets = None, {}
     if args.graphics:
-        graphics_dir = args.out_dir or Path(os.environ.get(
-            "PC_COMPAT_D3D12_PSO_CACHE_DIR") or args.pack.resolve().parent)
+        graphics_dir = cache_dir
         targets = select_graphics_records(
-            graphics_dir, args.start_index, args.limit, args.pack, args.gpr_source_dir)
+            graphics_dir, args.start_index, args.limit, fingerprint, args.gpr_source_dir)
+        if not targets and args.skip_missing_graphics:
+            print("Graphics prewarm skipped: no captured replay records", flush=True)
+            return 0
+    elif hosted:
+        known = None
+        if args.known_compute:
+            history = cache_dir / "warm_compute_psos.txt"
+            if not history.is_file():
+                raise RuntimeError(f"observed Compute history is missing: {history}")
+            known = {line for line in history.read_text(encoding="ascii").splitlines() if is_sha256(line)}
+        targets = [(sha, size) for sha, (size, samplers) in pack_targets.items()
+                   if (known is None or sha in known)
+                   and (not args.static_only or samplers)
+                   and (args.max_record_bytes is None or size <= args.max_record_bytes)]
+        # Match the legacy selector's ascending size/identity window before
+        # distributing large/short compiles across workers below.
+        targets.sort(key=lambda item: (item[1], item[0]))
+        stop = None if args.limit is None else args.start_index + args.limit
+        targets = targets[args.start_index:stop]
     else:
         select = [str(args.exe.resolve()), *common, "--driver-worker", "--list-targets", "--quiet"]
         if args.known_compute:
@@ -340,15 +396,47 @@ def main():
     # Largest first, distribute by estimated size rather than putting every
     # large shader at the tail. Native compiler still owns exact selection.
     targets.sort(key=lambda item: (-item[1], item[0]))
+    if args.persist_library:
+        # Keep the potentially large library open exactly once per stage.
+        # The native host bounds its in-flight compile window independently.
+        hashes = [sha for sha, _ in targets]
+        expected = set(hashes)
+        counts = collections.Counter()
+        completed = set()
+        started = time.monotonic()
+
+        def notify(sha, outcome):
+            if sha not in expected or sha in completed:
+                return
+            completed.add(sha)
+            counts[outcome[0]] += 1
+            if len(completed) % 10 == 1 or len(completed) == len(targets):
+                print(f"[{len(completed)}/{len(targets)}] compiled={counts['warmed']} driver_warmed=0 "
+                      f"cached={counts['cached']} failed={counts['failed']} "
+                      f"elapsed={time.monotonic()-started:.2f}s", flush=True)
+
+        timeout = args.timeout * max(1, math.ceil(len(targets) / args.batch_size))
+        outcome, _ = run_host_batch(args.pack, hashes, timeout, host_jobs, args.host_exe,
+                                    graphics_dir, args.gpr_source_dir, cache_dir=cache_dir,
+                                    persist_library=True, progress=notify)
+        if not outcome:
+            return 1
+        # Reconcile any rows written between the final report poll and exit.
+        final = collections.Counter(state for state, _ in outcome.values())
+        print(f"Summary: total={len(targets)} compiled={final['warmed']} driver_warmed=0 "
+              f"cached={final['cached']} failed=0 skipped=0 elapsed={time.monotonic()-started:.2f}s",
+              flush=True)
+        return 0
     batch_count = (len(targets) + args.batch_size - 1) // args.batch_size
     batches = collections.deque(
         [sha for sha, _ in targets[i::batch_count]] for i in range(batch_count)
     )
     results, failures = {}, set()
+    counts = collections.Counter()
     cpu_total, cpu_samples, launches = 0.0, 0, 0
     started = time.monotonic()
     print(f"Selected {len(targets)} PSOs; {args.processes} independent processes; "
-          f"up to {args.batch_size} targets per child; native jobs={1 if args.graphics else args.host_jobs if hosted else 1}", flush=True)
+          f"up to {args.batch_size} targets per child; native jobs={host_jobs if hosted else 1}", flush=True)
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.processes) as pool:
         active = {}
         while batches or active:
@@ -356,7 +444,8 @@ def main():
                 batch = batches.popleft()
                 if hosted:
                     f = pool.submit(run_host_batch, args.pack, batch, args.timeout,
-                                    args.host_jobs, args.host_exe, graphics_dir, args.gpr_source_dir)
+                                    host_jobs, args.host_exe, graphics_dir, args.gpr_source_dir,
+                                    cache_dir=cache_dir)
                 else:
                     f = pool.submit(run_batch, args.exe.resolve(), common, batch, args.timeout)
                 active[f] = batch
@@ -373,6 +462,7 @@ def main():
                         failures.add(sha)
                     else:
                         results[sha] = (state, ms)
+                        counts[state] += 1
                 remaining = [sha for sha in batch if sha not in outcome]
                 if len(batch) == 1:
                     failures.update(remaining)
@@ -381,17 +471,18 @@ def main():
                     batches.appendleft(remaining[:cut])
                     if remaining[cut:]:
                         batches.appendleft(remaining[cut:])
-                print(f"PROGRESS {len(results) + len(failures)}/{len(targets)} "
-                      f"ok={len(results)} failed={len(failures)}", flush=True)
+                print(f"[{len(results) + len(failures)}/{len(targets)}] compiled=0 "
+                      f"driver_warmed={counts['warmed']} cached={counts['cached']} failed={len(failures)} "
+                      f"elapsed={time.monotonic()-started:.2f}s", flush=True)
     elapsed = time.monotonic() - started
-    counts = collections.Counter(state for state, _ in results.values())
     # Hosted workers currently report native creation times but not full
     # process CPU accounting. Missing measurements are not zero CPU usage.
     cpu_summary = (f"cpu={cpu_total:.2f}s ({cpu_samples}/{launches} children measured) "
                    f"average_cores={cpu_total / max(elapsed, 0.001):.2f}"
                    if cpu_samples else "cpu=unmeasured average_cores=unmeasured")
-    print(f"SUMMARY total={len(targets)} cached={counts['cached']} warmed={counts['warmed']} "
-          f"failed={len(failures)} processes_launched={launches} wall={elapsed:.2f}s "
+    print(f"Summary: total={len(targets)} compiled=0 driver_warmed={counts['warmed']} "
+          f"cached={counts['cached']} failed={len(failures)} skipped=0 elapsed={elapsed:.2f}s "
+          f"processes_launched={launches} "
           f"{cpu_summary}", flush=True)
     for sha in sorted(failures):
         print(f"FAILED {sha}", flush=True)

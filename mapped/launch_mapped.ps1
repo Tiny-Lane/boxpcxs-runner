@@ -16,7 +16,6 @@ param(
     [string]$DiagnosticRunner,
     [string]$ReportPath,
     [string]$DllDirectory,
-    [string]$Keys,
     [string]$GameInputScript,
     [string]$GameInputScriptFile,
     [string]$GameInputLiveFile,
@@ -39,6 +38,8 @@ param(
     [string]$FsrSharpness,
     [ValidateSet('auto', '1', '0', 'cold_only')]
     [string]$MenuPrewarm,
+    [string]$StopEvent,
+    [switch]$CleanupOnly,
     [switch]$DryRun
 )
 
@@ -119,19 +120,70 @@ function Test-PcshPackHeaderAbi([string]$PackFile, [object]$AbiCheck) {
     }
 }
 
-# Playable profile mirrors a one-click gameplay launch unless -EnableDebug overrides it.
-if ($Playable -and -not $EnableDebug) {
-    $NoDebugger = $true
-    $NoDebugLayer = $true
-    $NoTrace = $true
+function Read-MappedSettings([string]$Path) {
+    $settings = @{}
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $settings }
+    $section = ''
+    foreach ($rawLine in Get-Content -LiteralPath $Path) {
+        $line = $rawLine.Trim()
+        if ($line -match '^\[([^\]]+)\]$') { $section = $Matches[1].Trim(); continue }
+        if ($line -match '^([^#;\[=][^=]*)=(.*)$') {
+            $settings["$section.$($Matches[1].Trim())"] = $Matches[2].Trim()
+        }
+    }
+    return $settings
+}
+
+function Get-MappedSetting([string]$Section, [string]$Key, [switch]$PreserveInlineComments) {
+    $value = if ($iniSettings.ContainsKey("$Section.$Key")) { $iniSettings["$Section.$Key"] } else { $iniSettings[".$Key"] }
+    if ($value -and -not $PreserveInlineComments) { return ($value -split '[#;]', 2)[0].Trim() }
+    return $value
+}
+
+function Get-IniBool([string]$Key, [bool]$Fallback) {
+    switch -Regex (Get-MappedSetting 'Launcher' $Key) {
+        '^(1|true|yes|on)$' { return $true }
+        '^(0|false|no|off)$' { return $false }
+        default { return $Fallback }
+    }
+}
+
+function ConvertTo-ConsoleProfile([string]$Value) {
+    switch -Regex ($Value.Trim()) {
+        '^(XSX|Anaconda|XboxSeriesX|XboxScarlettAnaconda|7)$' { return 'XSX' }
+        '^(XSS|Lockhart|XboxSeriesS|XboxScarlettLockhart|6)$' { return 'XSS' }
+    }
+}
+
+$defaultsCfg = Get-OptionalProp $cfg 'defaults' $null
+$configIniDefault = Resolve-ManifestPath (Get-OptionalProp $mappedCfg 'config_ini') $manifestDir
+$settingsIniPath = if ($env:PC_COMPAT_CONFIG_PATH) {
+    [IO.Path]::GetFullPath($env:PC_COMPAT_CONFIG_PATH)
+} elseif ($env:PC_COMPAT_ROOT) {
+    Join-Path $env:PC_COMPAT_ROOT 'config\pc_compat_settings.ini'
+} else { $configIniDefault }
+$iniSettings = if ($CleanupOnly) { @{} } else { Read-MappedSettings $settingsIniPath }
+
+# Runtime-owned INI values are read directly by the runtime. The runner resolves
+# only launch policy and explicit startup overrides, shared by CLI and GUI.
+if ($Playable) {
+    if (-not $EnableDebug) {
+        if (-not $PSBoundParameters.ContainsKey('NoDebugger')) { $NoDebugger = Get-IniBool 'noDebugger' $true }
+        if (-not $PSBoundParameters.ContainsKey('NoDebugLayer')) { $NoDebugLayer = -not (Get-IniBool 'debugLayer' $false) }
+        if (-not $PSBoundParameters.ContainsKey('NoTrace')) { $NoTrace = -not (Get-IniBool 'traceLog' $false) }
+    }
+    if (-not $PSBoundParameters.ContainsKey('NativeHost')) { $NativeHost = Get-IniBool 'nativeHost' $false }
+    if (-not $PSBoundParameters.ContainsKey('EnableMouseLook')) { $EnableMouseLook = Get-IniBool 'enableMouseLook' $false }
 }
 
 # Resolve timeout (Playable defaults to 600s; otherwise manifest default or 15s).
 if ($TimeoutMs -le 0) {
     if ($Playable) {
         $TimeoutMs = [int](Get-OptionalProp $mappedCfg 'playable_timeout_ms' 600000)
+        if ((Get-MappedSetting 'Launcher' 'runTimeout') -match '^(120|180|300|600)s$') {
+            $TimeoutMs = [int]$Matches[1] * 1000
+        }
     } else {
-        $defaultsCfg = Get-OptionalProp $cfg 'defaults' $null
         $manifestTimeoutMs = Get-OptionalProp $mappedCfg 'timeout_ms' $null
         if ($null -ne $manifestTimeoutMs) {
             $TimeoutMs = [int]$manifestTimeoutMs
@@ -206,11 +258,9 @@ if ($substDrive -notmatch '^[A-Za-z]:$') {
 $substRoot = $substDrive + '\'
 $packageId = [string](Get-OptionalProp $mappedCfg 'package_id' '')
 $titleHooksDefault = Resolve-ManifestPath (Get-OptionalProp $mappedCfg 'title_hooks_dll') $manifestDir
-$configIniDefault = Resolve-ManifestPath (Get-OptionalProp $mappedCfg 'config_ini') $manifestDir
 $defaultShaderPack = Resolve-ManifestPath (Get-OptionalProp $mappedCfg 'default_shader_pack') $manifestDir
 $defaultPsoCacheDir = Resolve-ManifestPath (Get-OptionalProp $mappedCfg 'default_pso_cache_dir') $manifestDir
 $defaultBcpackCacheDir = Resolve-ManifestPath (Get-OptionalProp $mappedCfg 'default_bcpack_cache_dir') $manifestDir
-$resolvedPsoCacheDir = if ($presetPsoCacheDir) { $presetPsoCacheDir } else { $defaultPsoCacheDir }
 $fallbackShaderPackName = [string](Get-OptionalProp $mappedCfg 'fallback_shader_pack_name' '')
 if (-not $fallbackShaderPackName -and $defaultShaderPack) {
     $fallbackShaderPackName = [System.IO.Path]::GetFileName($defaultShaderPack)
@@ -221,15 +271,15 @@ $defaultReportDir = Resolve-ManifestPath (Get-OptionalProp $mappedCfg 'report_di
 $playSessionsDir = Resolve-ManifestPath (Get-OptionalProp $mappedCfg 'play_sessions_dir' 'build/play_sessions') $manifestDir
 $sessionPrefix = [string](Get-OptionalProp $mappedCfg 'session_prefix' 'session')
 
-$dllPath = Resolve-DefaultDllDirectory
-if ($LockUpscalerOff) {
+$dllPath = if (-not $CleanupOnly) { Resolve-DefaultDllDirectory }
+if ($LockUpscalerOff -and -not $CleanupOnly) {
     foreach ($fsrName in @('amd_fidelityfx_loader_xbox.dll', 'amd_fidelityfx_upscaler_xbox.dll')) {
         if (-not (Test-Path -LiteralPath (Join-Path $dllPath $fsrName) -PathType Leaf)) {
             throw "Benchmark Off lock requires the compatibility shim DLL: $fsrName"
         }
     }
 }
-if ($Playable -and -not $DryRun) {
+if ($Playable -and -not $DryRun -and -not $CleanupOnly) {
     $requiredPlayable = @(Get-OptionalProp $mappedCfg 'required_playable_dlls' @(
         'GameInput.dll', 'd3d12_xs.dll', 'xmem.dll', 'AcpHal.dll',
         'xapu.dll', 'chad.dll', 'XCRDAPI.dll', 'xg_xs.dll'
@@ -237,8 +287,11 @@ if ($Playable -and -not $DryRun) {
     if (-not $DisableXgrShim -and ('xgameruntime.dll' -notin $requiredPlayable)) {
         $requiredPlayable += 'xgameruntime.dll'
     }
+    if ($NativeHost) { $requiredPlayable += 'boxpcxs-host.exe' }
     $missingDlls = @()
     foreach ($dll in $requiredPlayable) {
+        if ($DisableXgrShim -and $dll -ieq 'xgameruntime.dll') { continue }
+        if ($DisableFsrXboxShim -and $dll -in @('amd_fidelityfx_loader_xbox.dll', 'amd_fidelityfx_upscaler_xbox.dll', 'amd_fidelityfx_dx12.dll')) { continue }
         $dp = Join-Path $dllPath $dll
         if (-not (Test-Path -LiteralPath $dp -PathType Leaf)) {
             $missingDlls += $dp
@@ -281,7 +334,7 @@ $report = if ($ReportPath) {
 $effectiveTelemetryFile = $null
 if ($TelemetryPath) {
     $effectiveTelemetryFile = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TelemetryPath)
-} elseif ($Playable -and -not $EnableDebug) {
+} elseif ($Playable -and ($NoDebugger -or $NoTrace)) {
     $effectiveTelemetryFile = Join-Path $playSessionsDir ("{0}_{1}_telemetry.txt" -f $sessionPrefix, $timestamp)
 } elseif ($NoDebugger -or $NoTrace) {
     $existingTel = [Environment]::GetEnvironmentVariable('PC_COMPAT_TELEMETRY_FILE', 'Process')
@@ -292,14 +345,22 @@ if ($TelemetryPath) {
     }
 }
 
-$hostExe = Join-Path $dllPath 'boxpcxs-host.exe'
+$hostExe = if ($dllPath) { Join-Path $dllPath 'boxpcxs-host.exe' }
 
 # Build the planned shader pack candidate list (matching boxpcxs precedence).
 $oldTranslatedPack = [Environment]::GetEnvironmentVariable('PC_COMPAT_D3D12_TRANSLATED_SHADER_PACK', 'Process')
 $oldShaderCacheDir = [Environment]::GetEnvironmentVariable('PC_COMPAT_D3D12_SHADER_CACHE_DIR', 'Process')
+$iniPack = Get-MappedSetting 'Launcher' 'translatedShaderPack' -PreserveInlineComments
+$iniPsoCacheDir = Get-MappedSetting 'Launcher' 'psoCacheDir' -PreserveInlineComments
+$resolvedPsoCacheDir = if ($presetPsoCacheDir) { $presetPsoCacheDir }
+    elseif ($presetEnv['PC_COMPAT_D3D12_PSO_CACHE_DIR']) { $presetEnv['PC_COMPAT_D3D12_PSO_CACHE_DIR'] }
+    elseif ($env:PC_COMPAT_D3D12_PSO_CACHE_DIR) { $env:PC_COMPAT_D3D12_PSO_CACHE_DIR }
+    elseif ($iniPsoCacheDir) { Resolve-ManifestPath $iniPsoCacheDir $manifestDir }
+    else { $defaultPsoCacheDir }
 $translatedPackCandidates = @()
 if ($defaultShaderPack) { $translatedPackCandidates += $defaultShaderPack }
-if ($fallbackShaderPackName) { $translatedPackCandidates += (Join-Path $dllPath $fallbackShaderPackName) }
+if ($dllPath -and $fallbackShaderPackName) { $translatedPackCandidates += (Join-Path $dllPath $fallbackShaderPackName) }
+if ($iniPack) { $translatedPackCandidates = @(Resolve-ManifestPath $iniPack $manifestDir) + $translatedPackCandidates }
 if ($presetPack) {
     $translatedPackCandidates = @($presetPack)
 } elseif (-not [string]::IsNullOrWhiteSpace($oldTranslatedPack)) {
@@ -309,6 +370,42 @@ if ($presetPack) {
 } elseif (-not [string]::IsNullOrWhiteSpace($oldShaderCacheDir) -and $fallbackShaderPackName) {
     $translatedPackCandidates = @(Join-Path $oldShaderCacheDir $fallbackShaderPackName) + $translatedPackCandidates
 }
+
+$profileEnv = if ($presetEnv.Contains('PC_COMPAT_CONSOLE_PROFILE')) {
+    $presetEnv['PC_COMPAT_CONSOLE_PROFILE']
+} else { $env:PC_COMPAT_CONSOLE_PROFILE }
+$manifestProfile = ConvertTo-ConsoleProfile (Get-OptionalProp $defaultsCfg 'console_profile' 'XSS')
+if (-not $manifestProfile) { $manifestProfile = 'XSS' }
+$profileOverride = $null
+if ($ConsoleProfile) {
+    $profileOverride = if ($ConsoleProfile -eq 'Auto') { $manifestProfile } else { $ConsoleProfile }
+    $resolvedConsoleProfile = $profileOverride
+} else {
+    $resolvedConsoleProfile = ConvertTo-ConsoleProfile $profileEnv
+    if (-not $resolvedConsoleProfile) {
+        $resolvedConsoleProfile = ConvertTo-ConsoleProfile (Get-MappedSetting 'Console' 'consoleProfile')
+    }
+    if (-not $resolvedConsoleProfile) {
+        $profileOverride = $manifestProfile
+        $resolvedConsoleProfile = $manifestProfile
+    }
+}
+if (-not $GameInputScript) { $GameInputScript = Get-MappedSetting 'Launcher' 'gameInputScript' -PreserveInlineComments }
+
+# The preset environment and explicit switches override launcher-owned settings.
+$iniLaunchEnv = @{}
+foreach ($entry in @(
+    @{ Key = 'vsync'; Env = 'PC_COMPAT_D3D12_VSYNC'; Fallback = $false; Invert = $false },
+    @{ Key = 'gpuUploadHeap'; Env = 'PC_COMPAT_GPU_UPLOAD_HEAP'; Fallback = $true; Invert = $false },
+    @{ Key = 'lazyTranslatedPso'; Env = 'PC_COMPAT_D3D12_LAZY_PSO_SYNC_ON_BIND'; Fallback = $true; Invert = $true }
+)) {
+    if ($null -ne (Get-MappedSetting 'Launcher' $entry.Key)) {
+        $enabled = (Get-IniBool $entry.Key $entry.Fallback) -xor $entry.Invert
+        $iniLaunchEnv[$entry.Env] = if ($enabled) { '1' } else { '0' }
+    }
+}
+$inPlaceHeap = Get-MappedSetting 'Launcher' 'inPlaceHeap'
+if ($inPlaceHeap -in @('auto', '1', '0')) { $iniLaunchEnv['PC_COMPAT_INPLACE_HEAP'] = $inPlaceHeap }
 $resolvedShaderPack = $null
 foreach ($cand in $translatedPackCandidates) {
     if (-not [string]::IsNullOrWhiteSpace($cand) -and (Test-Path -LiteralPath $cand -PathType Leaf)) {
@@ -318,6 +415,14 @@ foreach ($cand in $translatedPackCandidates) {
 }
 
 if ($DryRun) {
+    $plannedUpscaler = if ($UpscalerMode) { $UpscalerMode }
+        elseif ($presetEnv['PC_COMPAT_UPSCALER_MODE']) { $presetEnv['PC_COMPAT_UPSCALER_MODE'] }
+        elseif ($env:PC_COMPAT_UPSCALER_MODE) { $env:PC_COMPAT_UPSCALER_MODE }
+        else { Get-MappedSetting 'Upscaler' 'upscalerMode' }
+    $plannedQuality = if ($UpscalerQuality) { $UpscalerQuality }
+        elseif ($presetEnv['PC_COMPAT_UPSCALER_QUALITY']) { $presetEnv['PC_COMPAT_UPSCALER_QUALITY'] }
+        elseif ($env:PC_COMPAT_UPSCALER_QUALITY) { $env:PC_COMPAT_UPSCALER_QUALITY }
+        else { Get-MappedSetting 'Upscaler' 'upscalerQuality' }
     $plan = [ordered]@{
         manifest          = $manifestPath
         target_name       = [string](Get-OptionalProp $cfg 'name' '')
@@ -338,51 +443,65 @@ if ($DryRun) {
         timeout_ms        = $TimeoutMs
         package_id        = $packageId
         title_hooks_dll   = $titleHooksDefault
-        config_ini        = $configIniDefault
+        config_ini        = $settingsIniPath
         shader_pack       = $resolvedShaderPack
         pso_cache_dir     = $resolvedPsoCacheDir
         bcpack_cache_dir  = if ($env:PC_COMPAT_XCRDAPI_BCPACK_CACHE_DIR) {
             $env:PC_COMPAT_XCRDAPI_BCPACK_CACHE_DIR
         } else { $defaultBcpackCacheDir }
-        console_profile   = $ConsoleProfile
-        upscaler_mode     = $UpscalerMode
+        console_profile   = $resolvedConsoleProfile
+        upscaler_mode     = $plannedUpscaler
+        upscaler_quality  = $plannedQuality
         lock_upscaler_off = $LockUpscalerOff.IsPresent
         no_debugger       = $NoDebugger.IsPresent
         no_debug_layer    = $NoDebugLayer.IsPresent
         no_trace          = $NoTrace.IsPresent
+        mouse_look        = $EnableMouseLook.IsPresent
+        game_input_script = $GameInputScript
+        menu_prewarm      = if ($MenuPrewarm) { $MenuPrewarm } else { Get-MappedSetting 'ShaderPrewarm' 'menuPrewarmMode' }
+        launcher_env      = $iniLaunchEnv
+        cleanup_only      = $CleanupOnly.IsPresent
     }
     $plan | ConvertTo-Json -Depth 6 | Write-Output
     exit 0
 }
 
+$entries = @()
 if (-not (Test-Path -LiteralPath $gameRoot -PathType Container)) {
     throw "Configured mapped.game_root does not exist: $gameRoot"
 }
-if ($NativeHost -and -not (Test-Path -LiteralPath $hostExe -PathType Leaf)) {
-    throw "Build and deploy boxpcxs-host.exe first: $hostExe"
-}
-$layout = @(Get-ChildItem -LiteralPath $gameRoot -File -Filter $layoutGlob)
-if ($layout.Count -ne 1) {
-    throw "Expected one layout manifest matching '$layoutGlob' in $gameRoot (found $($layout.Count))."
-}
-if (-not (Test-Path -LiteralPath $diag -PathType Leaf)) {
-    throw "Diagnostic runner not found: $diag (build via boxpcxs-runner/diag/build.ps1)."
-}
-$reportDir = Split-Path -Parent $report
-if ($reportDir -and -not (Test-Path -LiteralPath $reportDir -PathType Container)) {
-    if ($Playable) {
-        New-Item -ItemType Directory -Force -Path $reportDir | Out-Null
-    } else {
-        throw "The diagnostic report directory does not exist: $reportDir"
+if (-not $CleanupOnly) {
+    if ($NativeHost -and -not (Test-Path -LiteralPath $hostExe -PathType Leaf)) {
+        throw "Build and deploy boxpcxs-host.exe first: $hostExe"
     }
-}
-$driveEscape = [regex]::Escape($substDrive)
-if ((Test-Path -LiteralPath $substRoot) -or ((& subst.exe) -match "(?im)^$driveEscape")) {
-    throw "$substDrive is already in use."
-}
-$targetProcName = [IO.Path]::GetFileNameWithoutExtension($targetName)
-if (Get-Process -Name $targetProcName, 'boxpcxs-host' -ErrorAction SilentlyContinue) {
-    throw "The target executable ($targetProcName or boxpcxs-host) is already running."
+    $layout = @(Get-ChildItem -LiteralPath $gameRoot -File -Filter $layoutGlob)
+    if ($layout.Count -ne 1) {
+        throw "Expected one layout manifest matching '$layoutGlob' in $gameRoot (found $($layout.Count))."
+    }
+    if (-not (Test-Path -LiteralPath $diag -PathType Leaf)) {
+        throw "Diagnostic runner not found: $diag (build via boxpcxs-runner/diag/build.ps1)."
+    }
+    $reportDir = Split-Path -Parent $report
+    if ($reportDir -and -not (Test-Path -LiteralPath $reportDir -PathType Container)) {
+        if ($Playable) {
+            New-Item -ItemType Directory -Force -Path $reportDir | Out-Null
+        } else {
+            throw "The diagnostic report directory does not exist: $reportDir"
+        }
+    }
+
+    [xml]$package = Get-Content -LiteralPath $layout[0].FullName -Raw
+    $entries = @(foreach ($chunk in $package.Package.Chunk) {
+        foreach ($group in $chunk.FileGroup) {
+            ($group.DestinationPath.Trim('\') + '\' + $group.Include).TrimStart('\')
+        }
+    })
+    $entries += @($layout[0].Name)
+    foreach ($extra in $extraEntries) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$extra) -and ([string]$extra -notin $entries)) {
+            $entries += [string]$extra
+        }
+    }
 }
 
 if ($Playable) {
@@ -391,27 +510,15 @@ if ($Playable) {
     Write-Host '============================================================'
     Write-Host ("  DLL Dir     : {0}" -f $dllPath)
     Write-Host ("  Session Log : {0}" -f $report)
-    Write-Host ("  Telemetry   : {0}" -f $(if ($EnableDebug) { 'Debugger trace stream' } else { $effectiveTelemetryFile }))
+    Write-Host ("  Telemetry   : {0}" -f $(if (-not $effectiveTelemetryFile) { 'Debugger trace stream' } else { $effectiveTelemetryFile }))
     Write-Host ("  Timeout     : {0} ms" -f $TimeoutMs)
-    Write-Host ("  Mode        : {0}" -f $(if ($EnableDebug) { 'Debug (Debugger + DebugLayer + Trace ON)' } else { 'Playable FPS (NoDebugger + NoDebugLayer + NoTrace)' }))
+    Write-Host ("  Diagnostics : debugger={0} debug_layer={1} trace={2}" -f (-not $NoDebugger), (-not $NoDebugLayer), (-not $NoTrace))
     Write-Host ("  Mouse Look  : {0}" -f $(if ($EnableMouseLook) { 'Always ON (PC_COMPAT_GAMEINPUT_MOUSE=1)' } else { 'Hold RMB inside window / I,J,K,L' }))
     Write-Host '============================================================'
 }
 
-[xml]$package = Get-Content -LiteralPath $layout[0].FullName -Raw
 $rootedStage = [IO.Path]::GetFullPath($stage).TrimEnd('\') + '\'
 $rootedSource = [IO.Path]::GetFullPath($gameRoot).TrimEnd('\') + '\'
-$entries = @(foreach ($chunk in $package.Package.Chunk) {
-    foreach ($group in $chunk.FileGroup) {
-        ($group.DestinationPath.Trim('\') + '\' + $group.Include).TrimStart('\')
-    }
-})
-$entries += @($layout[0].Name)
-foreach ($extra in $extraEntries) {
-    if (-not [string]::IsNullOrWhiteSpace([string]$extra) -and ([string]$extra -notin $entries)) {
-        $entries += [string]$extra
-    }
-}
 
 $workBoundary = [IO.Path]::GetFullPath((Split-Path -Parent $work))
 function New-PlainDirectory([string]$Path) {
@@ -453,49 +560,104 @@ function Set-ScopedEnvIfUnset([string]$Name, [string]$Value) {
 
 $preparedImage = $null
 $mapped = $false
-$stagedXgrShim = $false
-$xgrStagePath = Join-Path $stage 'xgameruntime.dll'
-$stagedGameInput = $false
-$gameInputStagePath = Join-Path $stage 'GameInput.dll'
-$stagedXAudio2 = $false
-$xaudio2StagePath = Join-Path $stage 'XAudio2_9.dll'
 $fsrXboxGameDlls = @(
     'amd_fidelityfx_loader_xbox.dll',
     'amd_fidelityfx_upscaler_xbox.dll'
 )
-$fsrXboxShimDlls = @(
-    'amd_fidelityfx_loader_xbox.dll',
-    'amd_fidelityfx_upscaler_xbox.dll',
-    'amd_fidelityfx_dx12.dll'
-)
-$stagedFsrXboxGameRestores = [Collections.Generic.List[string]]::new()
-$stagedFsrDx12 = $false
-$fsrDx12StagePath = Join-Path $stage 'amd_fidelityfx_dx12.dll'
-$stagedXboxBvhBuilder = $false
-$xboxBvhBuilderStagePath = Join-Path $stage 'XboxBvhBuilder.dll'
+$fsrXboxShimDlls = $fsrXboxGameDlls + 'amd_fidelityfx_dx12.dll'
+$runtimeShims = @('xgameruntime.dll', 'GameInput.dll', 'XAudio2_9.dll', 'XboxBvhBuilder.dll') + $fsrXboxShimDlls
+$stagedShims = [Collections.Generic.List[string]]::new()
+$stageOwned = $false
+$stageMutexes = [Collections.Generic.List[Threading.Mutex]]::new()
+$stopHandle = $null
 $result = 1
 
-try {
-    New-PlainDirectory $work
-    New-PlainDirectory $stage
+function Restore-RuntimeShim([string]$Name) {
+    $destination = Join-Path $stage $Name
+    $existing = Get-Item -LiteralPath $destination -Force -ErrorAction SilentlyContinue
+    if (-not $existing) { return }
+    if ($existing.PSIsContainer) { throw "Unexpected shim directory at $destination." }
+    if ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        Remove-Item -LiteralPath $destination -Force
+        $existing = $null
+    }
+    $source = Join-Path $gameRoot $Name
+    if (Test-Path -LiteralPath $source -PathType Leaf) {
+        if (-not $existing -or $existing.Length -ne (Get-Item -LiteralPath $source).Length -or
+            (Get-FileHash -LiteralPath $destination).Hash -ne (Get-FileHash -LiteralPath $source).Hash) {
+            Copy-Item -LiteralPath $source -Destination $destination -Force
+        }
+    } elseif ($existing) {
+        Remove-Item -LiteralPath $destination -Force
+    }
+}
 
+function Stage-RuntimeShim([string]$Name) {
+    $source = Join-Path $dllPath $Name
+    if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { return }
+    $destination = Join-Path $stage $Name
+    $existing = Get-Item -LiteralPath $destination -Force -ErrorAction SilentlyContinue
+    if ($existing) {
+        if ($existing.PSIsContainer) { throw "Unexpected shim directory at $destination." }
+        if ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            Remove-Item -LiteralPath $destination -Force
+        }
+    }
+    $stagedShims.Add($Name)
+    Copy-Item -LiteralPath $source -Destination $destination -Force
+    Write-Host "Staged $Name into $substRoot from $source."
+}
+
+function Clear-StaleRuntimeStage {
+    foreach ($name in $runtimeShims) { Restore-RuntimeShim $name }
     # Sweep stale top-level native-host derivative executables (bpx-*.tmp).
-    $cleanedStale = 0
-    $lockedStale = 0
     foreach ($staleItem in @(Get-ChildItem -LiteralPath $stage -Filter 'bpx-*.tmp' -Force -ErrorAction SilentlyContinue)) {
         if ($staleItem.PSIsContainer -or ($staleItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
         Remove-Item -LiteralPath $staleItem.FullName -Force -ErrorAction SilentlyContinue
-        if (-not (Test-Path -LiteralPath $staleItem.FullName)) { ++$cleanedStale } else { ++$lockedStale }
+        if (Test-Path -LiteralPath $staleItem.FullName) { Write-Warning "Unable to remove $($staleItem.FullName)." }
     }
-    if ($cleanedStale -gt 0) {
-        Write-Host "Cleaned $cleanedStale stale native-host derivative file(s) (bpx-*.tmp) from $stage."
+}
+
+function Assert-LaunchNotStopped {
+    if ($stopHandle -and $stopHandle.WaitOne(0)) { throw [OperationCanceledException]::new('Launch was stopped.') }
+}
+
+try {
+    # Reserve both the stage directory and its process-visible drive until finally finishes.
+    $workHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($rootedStage.ToUpperInvariant())))
+    foreach ($mutexSuffix in @($substDrive.Substring(0, 1).ToUpperInvariant(), $workHash)) {
+        $mutex = [Threading.Mutex]::new($false, "Local\BoxPCXS.Mapped.$mutexSuffix")
+        try { $acquired = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $acquired = $true }
+        if (-not $acquired) { $mutex.Dispose(); throw "A mapped session owns $substDrive or $stage." }
+        $stageMutexes.Add($mutex)
     }
-    if ($lockedStale -gt 0) {
-        Write-Warning "Unable to remove $lockedStale stale native-host derivative file(s) (bpx-*.tmp) from $stage (still locked)."
+    if ($StopEvent) { $stopHandle = [Threading.EventWaitHandle]::OpenExisting($StopEvent) }
+    Assert-LaunchNotStopped
+    $targetProcName = [IO.Path]::GetFileNameWithoutExtension($targetName)
+    if (Get-Process -Name $targetProcName, 'boxpcxs-host' -ErrorAction SilentlyContinue) {
+        throw "The target executable ($targetProcName or boxpcxs-host) is already running."
     }
+    if ($rootedSource.StartsWith($rootedStage, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Staging directory may not contain the original game directory."
+    }
+    if ($CleanupOnly -and -not (Test-Path -LiteralPath $stage)) { exit 0 }
+    New-PlainDirectory $work
+    New-PlainDirectory $stage
+    $driveEscape = [regex]::Escape($substDrive)
+    $assignedDrive = & subst.exe | Where-Object { $_ -match "^$driveEscape\\: => (.*)$" } | Select-Object -First 1
+    if ($assignedDrive -and $assignedDrive -match ' => (.*)$' -and
+        [IO.Path]::GetFullPath($Matches[1]).TrimEnd('\') -ieq $rootedStage.TrimEnd('\')) {
+        & subst.exe $substDrive /D
+        if ($LASTEXITCODE -ne 0) { throw "Unable to remove the stale $substDrive mapping." }
+    }
+    if (-not $CleanupOnly -and (Test-Path -LiteralPath $substRoot)) { throw "$substDrive is already in use." }
+    $stageOwned = $true
+    Clear-StaleRuntimeStage
+    if ($CleanupOnly) { exit 0 }
 
     $linked = 0
     foreach ($entry in $entries) {
+        Assert-LaunchNotStopped
         $source = [IO.Path]::GetFullPath([IO.Path]::Combine($gameRoot, $entry))
         $destination = [IO.Path]::GetFullPath([IO.Path]::Combine($stage, $entry))
         if (-not $source.StartsWith($rootedSource, [StringComparison]::OrdinalIgnoreCase) -or
@@ -541,73 +703,12 @@ try {
         ++$linked
     }
 
-    $xgrSourcePath = Join-Path $dllPath 'xgameruntime.dll'
-    if ($DisableXgrShim) {
-        if (Test-Path -LiteralPath $xgrStagePath) { Remove-Item -LiteralPath $xgrStagePath -Force }
-        Write-Host 'xgameruntime.dll shim staging disabled (-DisableXgrShim).'
-    } elseif (Test-Path -LiteralPath $xgrSourcePath -PathType Leaf) {
-        Copy-Item -LiteralPath $xgrSourcePath -Destination $xgrStagePath -Force
-        $stagedXgrShim = $true
-        Write-Host "Staged xgameruntime.dll into $substRoot from $xgrSourcePath."
+    foreach ($name in $runtimeShims) {
+        if ($DisableXgrShim -and $name -ieq 'xgameruntime.dll') { continue }
+        if ($DisableFsrXboxShim -and $name -in $fsrXboxShimDlls) { continue }
+        Stage-RuntimeShim $name
     }
-
-    $gameInputSourcePath = Join-Path $dllPath 'GameInput.dll'
-    if (Test-Path -LiteralPath $gameInputSourcePath -PathType Leaf) {
-        Copy-Item -LiteralPath $gameInputSourcePath -Destination $gameInputStagePath -Force
-        $stagedGameInput = $true
-        Write-Host "Staged GameInput.dll into $substRoot from $gameInputSourcePath."
-    }
-
-    $xaudio2SourcePath = Join-Path $dllPath 'XAudio2_9.dll'
-    if (Test-Path -LiteralPath $xaudio2SourcePath -PathType Leaf) {
-        Copy-Item -LiteralPath $xaudio2SourcePath -Destination $xaudio2StagePath -Force
-        $stagedXAudio2 = $true
-        Write-Host "Staged XAudio2_9.dll into $substRoot from $xaudio2SourcePath."
-    }
-
-    if ($DisableFsrXboxShim) {
-        foreach ($fsrName in $fsrXboxGameDlls) {
-            $fsrGameSource = Join-Path $gameRoot $fsrName
-            $fsrStageDest = Join-Path $stage $fsrName
-            if (Test-Path -LiteralPath $fsrGameSource -PathType Leaf) {
-                $existingFsr = Get-Item -LiteralPath $fsrStageDest -Force -ErrorAction SilentlyContinue
-                $needsRestore = $true
-                if ($existingFsr -and -not $existingFsr.PSIsContainer -and -not ($existingFsr.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                    $gameAsset = Get-Item -LiteralPath $fsrGameSource -Force
-                    if ($existingFsr.Length -eq $gameAsset.Length -and
-                        (Get-FileHash -LiteralPath $fsrStageDest).Hash -eq (Get-FileHash -LiteralPath $fsrGameSource).Hash) {
-                        $needsRestore = $false
-                    }
-                }
-                if ($needsRestore) {
-                    if ($existingFsr -and ($existingFsr.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                        Remove-Item -LiteralPath $fsrStageDest -Force
-                    }
-                    Copy-Item -LiteralPath $fsrGameSource -Destination $fsrStageDest -Force
-                }
-            }
-        }
-        if (Test-Path -LiteralPath $fsrDx12StagePath) { Remove-Item -LiteralPath $fsrDx12StagePath -Force }
-        Write-Host 'FSR Xbox SDK shim staging disabled (-DisableFsrXboxShim); using original game FSR DLLs.'
-    } else {
-        foreach ($fsrName in $fsrXboxShimDlls) {
-            $fsrSourcePath = Join-Path $dllPath $fsrName
-            $fsrStageDest = Join-Path $stage $fsrName
-            if (Test-Path -LiteralPath $fsrSourcePath -PathType Leaf) {
-                $existingFsr = Get-Item -LiteralPath $fsrStageDest -Force -ErrorAction SilentlyContinue
-                if ($existingFsr -and ($existingFsr.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                    Remove-Item -LiteralPath $fsrStageDest -Force
-                }
-                Copy-Item -LiteralPath $fsrSourcePath -Destination $fsrStageDest -Force
-                if ($fsrName -eq 'amd_fidelityfx_dx12.dll') {
-                    $stagedFsrDx12 = $true
-                } else {
-                    $stagedFsrXboxGameRestores.Add($fsrName)
-                }
-                Write-Host "Staged $fsrName into $substRoot from $fsrSourcePath."
-            }
-        }
-    }
+    Assert-LaunchNotStopped
 
     & subst.exe $substDrive $stage
     if ($LASTEXITCODE -ne 0) { throw "Unable to map the staged resource layout as $substDrive." }
@@ -623,13 +724,15 @@ try {
     Set-ScopedEnv 'PC_COMPAT_D3D12_DEBUG' $(if ($NoDebugLayer) { '0' } else { '1' })
 
     if ($Playable) {
-        Set-ScopedEnv 'PC_COMPAT_GAMEINPUT_KB' '1'
-        Set-ScopedEnv 'PC_COMPAT_GAMEINPUT_MOUSE' $(if ($EnableMouseLook) { '1' } else { $null })
+        Set-ScopedEnvIfUnset 'PC_COMPAT_GAMEINPUT_KB' '1'
+        if ($EnableMouseLook) { Set-ScopedEnv 'PC_COMPAT_GAMEINPUT_MOUSE' '1' }
     }
 
-    # Apply manifest default environment (only when not already set by caller).
-    $defaultsObj = Get-OptionalProp $cfg 'defaults' $null
-    foreach ($envBlock in @((Get-OptionalProp $defaultsObj 'env' $null), (Get-OptionalProp $mappedCfg 'default_env' $null))) {
+    foreach ($kv in $iniLaunchEnv.GetEnumerator()) {
+        Set-ScopedEnvIfUnset $kv.Key $kv.Value
+    }
+    # Apply manifest defaults only when neither the caller nor the settings supplied a value.
+    foreach ($envBlock in @((Get-OptionalProp $defaultsCfg 'env' $null), (Get-OptionalProp $mappedCfg 'default_env' $null))) {
         if ($envBlock) {
             foreach ($prop in $envBlock.PSObject.Properties) {
                 Set-ScopedEnvIfUnset $prop.Name ([string]$prop.Value)
@@ -640,53 +743,21 @@ try {
         Set-ScopedEnv $kv.Key $kv.Value
     }
 
-    $effectiveHwRt = [Environment]::GetEnvironmentVariable('PC_COMPAT_D3D12_HW_RT', 'Process')
-    $bvhShimSource = Join-Path $dllPath 'XboxBvhBuilder.dll'
-    $bvhGameSource = Join-Path $gameRoot 'XboxBvhBuilder.dll'
-    if ($effectiveHwRt -eq '0') {
-        if (Test-Path -LiteralPath $bvhGameSource -PathType Leaf) {
-            $existingBvh = Get-Item -LiteralPath $xboxBvhBuilderStagePath -Force -ErrorAction SilentlyContinue
-            $needsBvhRestore = $true
-            if ($existingBvh -and -not $existingBvh.PSIsContainer -and -not ($existingBvh.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                $gameBvhAsset = Get-Item -LiteralPath $bvhGameSource -Force
-                if ($existingBvh.Length -eq $gameBvhAsset.Length -and
-                    (Get-FileHash -LiteralPath $xboxBvhBuilderStagePath).Hash -eq (Get-FileHash -LiteralPath $bvhGameSource).Hash) {
-                    $needsBvhRestore = $false
-                }
-            }
-            if ($needsBvhRestore) {
-                if ($existingBvh -and ($existingBvh.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                    Remove-Item -LiteralPath $xboxBvhBuilderStagePath -Force
-                }
-                Copy-Item -LiteralPath $bvhGameSource -Destination $xboxBvhBuilderStagePath -Force
-            }
-        }
-        Write-Host 'XboxBvhBuilder.dll HW-RT shim disabled (PC_COMPAT_D3D12_HW_RT=0); using original game XboxBvhBuilder.dll.'
-    } elseif (Test-Path -LiteralPath $bvhShimSource -PathType Leaf) {
-        $existingBvh = Get-Item -LiteralPath $xboxBvhBuilderStagePath -Force -ErrorAction SilentlyContinue
-        if ($existingBvh -and ($existingBvh.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            Remove-Item -LiteralPath $xboxBvhBuilderStagePath -Force
-        }
-        Copy-Item -LiteralPath $bvhShimSource -Destination $xboxBvhBuilderStagePath -Force
-        $stagedXboxBvhBuilder = $true
-        Write-Host "Staged XboxBvhBuilder.dll into $substRoot from $bvhShimSource."
-    }
-
     if ($resolvedShaderPack) {
         Set-ScopedEnv 'PC_COMPAT_D3D12_TRANSLATED_SHADER_PACK' $resolvedShaderPack
         Write-Host "Translated shader pack: $resolvedShaderPack"
     }
-    if ($presetPsoCacheDir) {
-        Set-ScopedEnv 'PC_COMPAT_D3D12_PSO_CACHE_DIR' $presetPsoCacheDir
-    } elseif ($defaultPsoCacheDir) {
-        Set-ScopedEnvIfUnset 'PC_COMPAT_D3D12_PSO_CACHE_DIR' $defaultPsoCacheDir
+    if ($resolvedPsoCacheDir) {
+        Set-ScopedEnv 'PC_COMPAT_D3D12_PSO_CACHE_DIR' $resolvedPsoCacheDir
     }
     if ($defaultBcpackCacheDir) {
         Set-ScopedEnvIfUnset 'PC_COMPAT_XCRDAPI_BCPACK_CACHE_DIR' $defaultBcpackCacheDir
     }
     if ($packageId) {
         Set-ScopedEnvIfUnset 'PC_COMPAT_PACKAGE_ID' $packageId
+        Set-ScopedEnvIfUnset 'PC_COMPAT_LEGACY_STORAGE_ROOT' $defaultWorkDir
     }
+    Set-ScopedEnvIfUnset 'PC_COMPAT_PACKAGE_ROOT' $substRoot
     if ($titleHooksDefault -and (Test-Path -LiteralPath $titleHooksDefault -PathType Leaf)) {
         if ([string]::IsNullOrEmpty([Environment]::GetEnvironmentVariable('PC_COMPAT_TITLE_HOOKS_DLL', 'Process'))) {
             Set-ScopedEnv 'PC_COMPAT_TITLE_HOOKS_DLL' $titleHooksDefault
@@ -694,101 +765,27 @@ try {
         }
     }
 
-    $oldConfigPath = [Environment]::GetEnvironmentVariable('PC_COMPAT_CONFIG_PATH', 'Process')
-    $settingsIniPath = $configIniDefault
-    if (-not [string]::IsNullOrWhiteSpace($oldConfigPath)) {
-        $settingsIniPath = $oldConfigPath
-    } elseif (-not [string]::IsNullOrWhiteSpace($env:PC_COMPAT_ROOT)) {
-        $settingsIniPath = Join-Path $env:PC_COMPAT_ROOT 'config\pc_compat_settings.ini'
-    } elseif ($settingsIniPath) {
+    if ($settingsIniPath) {
         Set-ScopedEnv 'PC_COMPAT_CONFIG_PATH' $settingsIniPath
     }
-
-    $iniConsoleProfile = $null
-    $iniUpscalerMode = $null
-    $iniUpscalerQuality = $null
-    if ($settingsIniPath -and (Test-Path -LiteralPath $settingsIniPath -PathType Leaf)) {
-        foreach ($rawLine in Get-Content -LiteralPath $settingsIniPath) {
-            $line = ($rawLine -split '[#;]', 2)[0].Trim()
-            if (-not $line -or $line.StartsWith('[')) { continue }
-            $eqIdx = $line.IndexOf('=')
-            if ($eqIdx -le 0) { continue }
-            $k = $line.Substring(0, $eqIdx).Trim()
-            $v = $line.Substring($eqIdx + 1).Trim()
-            switch -Exact ($k.ToLowerInvariant()) {
-                'consoleprofile'  { if ($v) { $iniConsoleProfile = $v } }
-                'upscalermode'    {
-                    if ($v) {
-                        $iniUpscalerMode = switch ($v) {
-                            'Auto'  { 'Auto' }
-                            'FSR'   { 'FSR' }
-                            '1'     { 'FSR' }
-                            default { 'Off' }
-                        }
-                    }
-                }
-                'upscalerquality' { if ($v) { $iniUpscalerQuality = $v } }
-            }
-        }
+    if ($profileOverride) {
+        Set-ScopedEnv 'PC_COMPAT_CONSOLE_PROFILE' $profileOverride
+        Write-Host "Console profile selected: $profileOverride"
     }
-
-    $oldConsoleProfile = [Environment]::GetEnvironmentVariable('PC_COMPAT_CONSOLE_PROFILE', 'Process')
-    if ($ConsoleProfile -eq 'XSX' -or $ConsoleProfile -eq 'XSS') {
-        Set-ScopedEnv 'PC_COMPAT_CONSOLE_PROFILE' $ConsoleProfile
-        Write-Host "Console profile set (-ConsoleProfile): $ConsoleProfile"
-    } elseif ($ConsoleProfile -eq 'Auto') {
-        if ($iniConsoleProfile) {
-            Set-ScopedEnv 'PC_COMPAT_CONSOLE_PROFILE' $iniConsoleProfile
-            Write-Host "Console profile from INI (-ConsoleProfile Auto): $iniConsoleProfile"
-        } elseif (-not [string]::IsNullOrEmpty($oldConsoleProfile)) {
-            Set-ScopedEnv 'PC_COMPAT_CONSOLE_PROFILE' $null
-        }
-    } elseif ([string]::IsNullOrEmpty($oldConsoleProfile) -and $iniConsoleProfile) {
-        Set-ScopedEnv 'PC_COMPAT_CONSOLE_PROFILE' $iniConsoleProfile
-    }
-
     if ($LockUpscalerOff) {
         Set-ScopedEnv 'PC_COMPAT_BENCHMARK_UPSCALER_OFF' '1'
         Write-Host 'Benchmark upscaler lock: Off'
     }
-
-    $oldFsrHookGame = [Environment]::GetEnvironmentVariable('PC_COMPAT_FSR_XBOX_HOOK_GAME', 'Process')
-    $oldUpscalerMode = [Environment]::GetEnvironmentVariable('PC_COMPAT_UPSCALER_MODE', 'Process')
-    if (-not [string]::IsNullOrEmpty($UpscalerMode)) {
-        switch ($UpscalerMode) {
-            'FSR' {
-                Set-ScopedEnv 'PC_COMPAT_UPSCALER_MODE' 'FSR'
-                Set-ScopedEnv 'PC_COMPAT_FSR_XBOX_HOOK_GAME' '1'
-                Write-Host 'Upscaler mode set (-UpscalerMode FSR): PC_COMPAT_UPSCALER_MODE=FSR, PC_COMPAT_FSR_XBOX_HOOK_GAME=1'
-            }
-            'Off' {
-                Set-ScopedEnv 'PC_COMPAT_UPSCALER_MODE' 'Off'
-                Set-ScopedEnv 'PC_COMPAT_FSR_XBOX_HOOK_GAME' '0'
-                Write-Host 'Upscaler mode set (-UpscalerMode Off): PC_COMPAT_UPSCALER_MODE=Off, PC_COMPAT_FSR_XBOX_HOOK_GAME=0'
-            }
-            'Auto' {
-                Set-ScopedEnv 'PC_COMPAT_UPSCALER_MODE' 'Auto'
-                if ([string]::IsNullOrEmpty($oldFsrHookGame)) {
-                    Set-ScopedEnv 'PC_COMPAT_FSR_XBOX_HOOK_GAME' '1'
-                }
-                Write-Host 'Upscaler mode set (-UpscalerMode Auto): PC_COMPAT_UPSCALER_MODE=Auto'
-            }
-        }
-    } else {
-        if ([string]::IsNullOrEmpty($oldFsrHookGame)) {
-            Set-ScopedEnv 'PC_COMPAT_FSR_XBOX_HOOK_GAME' '1'
-        }
-        if ([string]::IsNullOrEmpty($oldUpscalerMode) -and $iniUpscalerMode) {
-            Set-ScopedEnv 'PC_COMPAT_UPSCALER_MODE' $iniUpscalerMode
+    if ($UpscalerMode) {
+        Set-ScopedEnv 'PC_COMPAT_UPSCALER_MODE' $UpscalerMode
+        if ($UpscalerMode -ne 'Auto' -and -not (Get-MappedSetting 'Upscaler' 'hookGame')) {
+            # Older INIs used the selected mode as the hook default. Keep explicit
+            # environment overrides and the canonical INI key in control.
+            Set-ScopedEnvIfUnset 'PC_COMPAT_FSR_XBOX_HOOK_GAME' $(if ($UpscalerMode -eq 'FSR') { '1' } else { '0' })
         }
     }
-
-    $oldUpscalerQuality = [Environment]::GetEnvironmentVariable('PC_COMPAT_UPSCALER_QUALITY', 'Process')
-    if (-not [string]::IsNullOrEmpty($UpscalerQuality)) {
+    if ($UpscalerQuality) {
         Set-ScopedEnv 'PC_COMPAT_UPSCALER_QUALITY' $UpscalerQuality
-        Write-Host "Upscaler quality set (-UpscalerQuality): PC_COMPAT_UPSCALER_QUALITY=$UpscalerQuality"
-    } elseif ($iniUpscalerQuality -and [string]::IsNullOrEmpty($oldUpscalerQuality)) {
-        Set-ScopedEnv 'PC_COMPAT_UPSCALER_QUALITY' $iniUpscalerQuality
     }
 
     if (-not [string]::IsNullOrWhiteSpace($FsrSharpness)) {
@@ -832,7 +829,9 @@ try {
     Set-ScopedEnv 'TEMP' $work
     Set-ScopedEnv 'TMP' $work
 
+    Assert-LaunchNotStopped
     $diagArgs = @()
+    if ($StopEvent) { $diagArgs += @('--stop-event', $StopEvent) }
     if ($NoDebugger) {
         Write-Host 'Direct no-debugger mode enabled (--no-debugger).'
         $diagArgs += '--no-debugger'
@@ -840,7 +839,7 @@ try {
     $executionExe = Join-Path $substRoot $targetName
     if ($NativeHost) {
         $candidate = Join-Path $substRoot ('bpx-' + [Guid]::NewGuid().ToString('N') + '.tmp')
-        $preparedImage = $candidate
+        $preparedImage = Join-Path $stage ([IO.Path]::GetFileName($candidate))
         & $hostExe prepare-exe $executionExe $candidate
         if ($LASTEXITCODE -ne 0) { throw 'Native host image preparation failed.' }
         $diagArgs += @('--hosted-image', $executionExe, $preparedImage)
@@ -848,9 +847,12 @@ try {
         Write-Host "Native execution host: $executionExe"
     }
     $diagArgs += @($executionExe, $dllPath, $substRoot, $TimeoutMs.ToString(), $report)
-    if ($Keys) { $diagArgs += $Keys }
+    Assert-LaunchNotStopped
     & $diag @diagArgs
     $result = $LASTEXITCODE
+} catch [OperationCanceledException] {
+    Write-Host $_.Exception.Message
+    $result = 130
 } finally {
     try {
         if ($mapped) {
@@ -871,29 +873,23 @@ try {
             }
         }
     } finally {
-        if ($stagedXgrShim) { Remove-Item -LiteralPath $xgrStagePath -Force -ErrorAction SilentlyContinue }
-        if ($stagedGameInput) { Remove-Item -LiteralPath $gameInputStagePath -Force -ErrorAction SilentlyContinue }
-        if ($stagedXAudio2) { Remove-Item -LiteralPath $xaudio2StagePath -Force -ErrorAction SilentlyContinue }
-        if ($stagedFsrDx12) { Remove-Item -LiteralPath $fsrDx12StagePath -Force -ErrorAction SilentlyContinue }
-        foreach ($fsrName in $stagedFsrXboxGameRestores) {
-            $fsrGameSource = Join-Path $gameRoot $fsrName
-            $fsrStageDest = Join-Path $stage $fsrName
-            if (Test-Path -LiteralPath $fsrGameSource -PathType Leaf) {
-                Copy-Item -LiteralPath $fsrGameSource -Destination $fsrStageDest -Force -ErrorAction SilentlyContinue
-            } else {
-                Remove-Item -LiteralPath $fsrStageDest -Force -ErrorAction SilentlyContinue
-            }
-        }
-        if ($stagedXboxBvhBuilder) {
-            $bvhGameSource = Join-Path $gameRoot 'XboxBvhBuilder.dll'
-            if (Test-Path -LiteralPath $bvhGameSource -PathType Leaf) {
-                Copy-Item -LiteralPath $bvhGameSource -Destination $xboxBvhBuilderStagePath -Force -ErrorAction SilentlyContinue
-            } else {
-                Remove-Item -LiteralPath $xboxBvhBuilderStagePath -Force -ErrorAction SilentlyContinue
-            }
+        $stageCleanupError = $null
+        foreach ($name in $stagedShims) {
+            try { Restore-RuntimeShim $name } catch { $stageCleanupError = $_; Write-Warning $_.Exception.Message }
         }
         foreach ($locked in $locks) { $locked.Dispose() }
-
+        $sessionGbufDir = [Environment]::GetEnvironmentVariable('PC_COMPAT_D3D12_CAPTURE_GBUFFER_DIR', 'Process')
+        foreach ($kv in $savedEnv.GetEnumerator()) {
+            [Environment]::SetEnvironmentVariable($kv.Key, $kv.Value, 'Process')
+        }
+        if ($stopHandle) { $stopHandle.Dispose() }
+        foreach ($mutex in $stageMutexes) {
+            $mutex.ReleaseMutex()
+            $mutex.Dispose()
+        }
+        if ($stageCleanupError) { throw $stageCleanupError }
+    }
+    if ($stageOwned -and -not $CleanupOnly) {
         $keepSyncTrace = $KeepTrace.IsPresent -or ([Environment]::GetEnvironmentVariable('PC_COMPAT_KEEP_TRACE', 'Process') -eq '1')
         if (-not $keepSyncTrace) {
             $syncPruneRoots = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -909,7 +905,7 @@ try {
                     }
                 }
             }
-            $envGbufDir = [Environment]::GetEnvironmentVariable('PC_COMPAT_D3D12_CAPTURE_GBUFFER_DIR', 'Process')
+            $envGbufDir = $sessionGbufDir
             if (-not [string]::IsNullOrWhiteSpace($envGbufDir) -and (Test-Path -LiteralPath $envGbufDir -PathType Container)) {
                 [void]$syncPruneRoots.Add($envGbufDir)
             }
@@ -929,8 +925,11 @@ try {
             if ($work) { [void]$protectedRunDirs.Add([IO.Path]::GetFullPath($work)) }
 
             $prunableRuns = [Collections.Generic.List[IO.DirectoryInfo]]::new()
+            $reportBoundary = [IO.Path]::GetFullPath($defaultReportDir).TrimEnd('\') + '\'
             foreach ($subDir in @(Get-ChildItem -LiteralPath $defaultReportDir -Directory -ErrorAction SilentlyContinue)) {
                 $fullSub = [IO.Path]::GetFullPath($subDir.FullName)
+                if (-not $fullSub.StartsWith($reportBoundary, [StringComparison]::OrdinalIgnoreCase) -or
+                    ($subDir.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
                 if ($protectedRunDirs.Contains($fullSub)) { continue }
                 if ($subDir.Name -in @('obj', 'play_sessions', 'cache', 'work', 'save', 'rt', 'pso', 'mapped_root')) { continue }
                 if ((Test-Path -LiteralPath (Join-Path $fullSub '.baseline') -PathType Leaf) -or
@@ -954,9 +953,6 @@ try {
             }
         }
 
-        foreach ($kv in $savedEnv.GetEnumerator()) {
-            [Environment]::SetEnvironmentVariable($kv.Key, $kv.Value, 'Process')
-        }
         if ($Playable) {
             Write-Host ("Session log saved to: {0}" -f $report)
         }

@@ -62,7 +62,7 @@ function Invoke-PsoPrewarmPipeline {
     $gfxManifest = Join-Path $RunDir 'graphics.txt'
     $gfxDir = Join-Path $RunDir 'gfx-prewarm'
     $warmProcessesPy = Join-Path $PSScriptRoot 'precompile_shaders/warm_processes.py'
-    $gfxTargets = @(& python $warmProcessesPy --list-graphics-targets --out-dir $CacheDir --pack $PackPath |
+    $gfxTargets = @(& python $warmProcessesPy --list-graphics-targets --host-exe $HostExe --out-dir $CacheDir --pack $PackPath |
         ForEach-Object { $_.Trim() } | Where-Object { $_ })
     if ($LASTEXITCODE -ne 0) {
         throw "Graphics warm target resolution failed with exit code $LASTEXITCODE"

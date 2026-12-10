@@ -22,6 +22,8 @@ param(
     [ValidateSet('Auto', 'Off', 'FSR')][string]$UpscalerMode,
     [ValidateSet('Native', 'Quality', 'Balanced', 'Performance', 'UltraPerformance')][string]$UpscalerQuality,
     [string]$FsrSharpness,
+    [ValidateSet('auto', '1', '0', 'cold_only')][string]$MenuPrewarm,
+    [string]$GameInputScript,
     [switch]$LockUpscalerOff,
     [string]$Preset,
     [switch]$NativeHost,
@@ -111,8 +113,12 @@ if ($Action -eq 'precompile') {
     }
     $hasExplicitPack = $PrecompileArgs -and ($PrecompileArgs -contains '-PackPath')
     $hasExplicitOut = $PrecompileArgs -and ($PrecompileArgs -contains '-OutDir')
+    $hasExplicitRuntimeBin = $PrecompileArgs -and ($PrecompileArgs -contains '-RuntimeBin')
+    $precompileBin = if ($RuntimeBin) { [System.IO.Path]::GetFullPath($RuntimeBin) }
+        else { Resolve-ManifestPath (Get-OptionalProp $runtimeCfg 'default_runtime_bin' $null) $manifestDir }
     if ($packPath -and -not $hasExplicitPack) { $argsList += @('-PackPath', $packPath) }
     if ($outDir -and -not $hasExplicitOut) { $argsList += @('-OutDir', $outDir) }
+    if ($precompileBin -and -not $hasExplicitRuntimeBin) { $argsList += @('-RuntimeBin', $precompileBin) }
     if ($NativeHost -and (-not $PrecompileArgs -or ($PrecompileArgs -notcontains '-NativeHost'))) {
         $argsList += '-NativeHost'
     }
@@ -121,7 +127,8 @@ if ($Action -eq 'precompile') {
         [ordered]@{ action = $Action; script = $precompileScript; arguments = $argsList } | ConvertTo-Json -Depth 4
         exit 0
     }
-    & $precompileScript @argsList
+    # -File binds the named tokens. Array splatting into a script call binds them positionally.
+    & pwsh -NoProfile -File $precompileScript @argsList
     exit $LASTEXITCODE
 }
 
@@ -136,16 +143,18 @@ if (($Action -eq 'launch' -or $Action -eq 'play') -and $mappedCfg) {
     if ($UpscalerMode) { $mappedParams.UpscalerMode = $UpscalerMode }
     if ($UpscalerQuality) { $mappedParams.UpscalerQuality = $UpscalerQuality }
     if ($FsrSharpness) { $mappedParams.FsrSharpness = $FsrSharpness }
+    if ($MenuPrewarm) { $mappedParams.MenuPrewarm = $MenuPrewarm }
+    if ($GameInputScript) { $mappedParams.GameInputScript = $GameInputScript }
     if ($LockUpscalerOff) { $mappedParams.LockUpscalerOff = $true }
     if ($Preset) { $mappedParams.Preset = $Preset }
-    if ($NativeHost) { $mappedParams.NativeHost = $true }
+    if ($PSBoundParameters.ContainsKey('NativeHost')) { $mappedParams.NativeHost = $NativeHost }
     if ($DisableVSync) { $mappedParams.DisableVSync = $true }
     if ($DisableXgrShim) { $mappedParams.DisableXgrShim = $true }
     if ($DisableFsrXboxShim) { $mappedParams.DisableFsrXboxShim = $true }
-    if ($NoDebugger) { $mappedParams.NoDebugger = $true }
-    if ($NoDebugLayer) { $mappedParams.NoDebugLayer = $true }
-    if ($NoTrace) { $mappedParams.NoTrace = $true }
-    if ($EnableMouseLook) { $mappedParams.EnableMouseLook = $true }
+    if ($PSBoundParameters.ContainsKey('NoDebugger')) { $mappedParams.NoDebugger = $NoDebugger }
+    if ($PSBoundParameters.ContainsKey('NoDebugLayer')) { $mappedParams.NoDebugLayer = $NoDebugLayer }
+    if ($PSBoundParameters.ContainsKey('NoTrace')) { $mappedParams.NoTrace = $NoTrace }
+    if ($PSBoundParameters.ContainsKey('EnableMouseLook')) { $mappedParams.EnableMouseLook = $EnableMouseLook }
     if ($EnableDebug) { $mappedParams.EnableDebug = $true }
     if ($ReportPath) { $mappedParams.ReportPath = $ReportPath }
     if ($TelemetryPath) { $mappedParams.TelemetryPath = $TelemetryPath }

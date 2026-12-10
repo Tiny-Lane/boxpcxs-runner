@@ -138,6 +138,55 @@ class MappedRunnerTests(unittest.TestCase):
             self.assertIn("-TimeoutMs 45000", proc.stdout)
             self.assertEqual(list((manifest_path.parent / "build").iterdir()), [])
 
+    def test_play_uses_same_ini_as_direct_mapped_launch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            manifest_path, _, selected_pack = self._create_sample_mapped_workspace(Path(td))
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["defaults"]["console_profile"] = "XSX"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            settings_path = manifest_path.parent / "config" / "pc_compat_settings.ini"
+            settings_path.write_text(
+                "[Console]\nconsoleProfile=Auto\n"
+                "[Upscaler]\nupscalerMode=FSR\nupscalerQuality=Balanced\n"
+                "[ShaderPrewarm]\nmenuPrewarmMode=ColdOnly\n"
+                "[Launcher]\nconsoleProfile=XSS\nvsync=1\ngpuUploadHeap=0\ninPlaceHeap=1\n"
+                "lazyTranslatedPso=0\nnoDebugger=0\ndebugLayer=1\ntraceLog=1\n"
+                "runTimeout=180s\nnativeHost=1\nenableMouseLook=1\n"
+                "translatedShaderPack=cache/preset.pcshp\npsoCacheDir=cache/preset-pso\n"
+                "gameInputScript=hold A;wait 20\n", encoding="utf-8",
+            )
+            cli = self._run(manifest_path, "-Action", "play", "-DryRun")
+            direct = subprocess.run(
+                [PWSH, "-NoProfile", "-File", str(RUNNER_ROOT / "mapped" / "launch_mapped.ps1"),
+                 "-Manifest", str(manifest_path), "-Playable", "-DryRun"],
+                capture_output=True, text=True, timeout=30, check=False,
+            )
+            self.assertEqual(cli.returncode, 0, msg=cli.stderr + cli.stdout)
+            self.assertEqual(direct.returncode, 0, msg=direct.stderr + direct.stdout)
+            plans = [json.loads(result.stdout) for result in (cli, direct)]
+            for plan in plans:
+                self.assertEqual(Path(plan["config_ini"]), settings_path)
+                self.assertEqual(Path(plan["shader_pack"]), selected_pack)
+                self.assertEqual(Path(plan["pso_cache_dir"]), selected_pack.parent / "preset-pso")
+                self.assertEqual(plan["console_profile"], "XSX")
+                self.assertEqual(plan["upscaler_mode"], "FSR")
+                self.assertEqual(plan["upscaler_quality"], "Balanced")
+                self.assertEqual(plan["menu_prewarm"], "ColdOnly")
+                self.assertEqual(plan["game_input_script"], "hold A;wait 20")
+                self.assertEqual(plan["timeout_ms"], 180000)
+                self.assertTrue(plan["native_host"])
+                self.assertTrue(plan["mouse_look"])
+                self.assertFalse(plan["no_debugger"])
+                self.assertFalse(plan["no_debug_layer"])
+                self.assertFalse(plan["no_trace"])
+                self.assertEqual(plan["launcher_env"], {
+                    "PC_COMPAT_D3D12_VSYNC": "1",
+                    "PC_COMPAT_GPU_UPLOAD_HEAP": "0",
+                    "PC_COMPAT_INPLACE_HEAP": "1",
+                    "PC_COMPAT_D3D12_LAZY_PSO_SYNC_ON_BIND": "1",
+                })
+            self.assertFalse((manifest_path.parent / "work").exists())
+
     def test_active_and_precompile_dry_runs_do_not_execute(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

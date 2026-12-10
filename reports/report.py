@@ -10,10 +10,11 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from collectors.telemetry_fields import parse_telemetry_text  # noqa: E402
+from collectors.timeline import read_memory_timeline, read_telemetry_timeline  # noqa: E402
 from validators.validate_run import (  # noqa: E402
     compare_with_baseline,
     parse_kv_fields,
-    parse_telemetry_text,
     read_text,
 )
 
@@ -24,10 +25,6 @@ TICK = chr(96)
 
 def read_json(path: Path) -> Any:
     return json.loads(read_text(path)) if path.is_file() else None
-
-
-def read_jsonl(path: Path) -> list[Any]:
-    return [json.loads(x) for x in read_text(path).splitlines() if x.strip()]
 
 
 def collect_stage_report(root: Path, name: str) -> dict[str, Any]:
@@ -93,14 +90,13 @@ def collect_stage_report(root: Path, name: str) -> dict[str, Any]:
             writer.writeheader()
             writer.writerows(frames)
 
-    samples = read_jsonl(d / "process-memory.jsonl")
     target = proc.get("target_pid")
-    filtered = [s for s in samples if target is not None and s.get("pid") == target]
+    filtered = [s for s in read_memory_timeline(d) if target is not None and s.get("pid") == target]
     out["memory"] = {"samples": len(filtered), "pid": target}
     if filtered:
         for key in ("working_set_bytes", "private_bytes", "virtual_bytes"):
-            out["memory"]["peak_" + key] = max(x[key] for x in filtered)
-        out["memory"]["last_cpu_ms"] = filtered[-1]["cpu_ms"]
+            out["memory"]["peak_" + key] = max((x[key] for x in filtered if key in x), default=None)
+        out["memory"]["last_cpu_ms"] = filtered[-1].get("cpu_ms")
 
     out["hooks"] = []
     for line in read_text(d / "hook.txt").splitlines():
@@ -113,9 +109,8 @@ def collect_stage_report(root: Path, name: str) -> dict[str, Any]:
         with p.open(encoding="utf-8", newline="") as f:
             out["audit_csv"][p.name] = sum(1 for _ in csv.DictReader(f))
 
-    snapshots = read_jsonl(d / "telemetry-timeline.jsonl")
-    out["telemetry_snapshots"] = len(snapshots)
-    out["telemetry"] = parse_telemetry_text(read_text(d / "telemetry.txt"))
+    out["telemetry_snapshots"] = sum(1 for _ in read_telemetry_timeline(d))
+    out["telemetry"] = parse_telemetry_text(read_text(d / "telemetry.txt"), flat=True)
     meta = out["telemetry"].get("telemetry_meta", {})
     if isinstance(meta, list):
         meta = meta[-1] if meta else {}

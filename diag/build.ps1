@@ -2,6 +2,8 @@
 [CmdletBinding()]
 param(
     [switch]$Clean,
+    [ValidateRange(1, 256)]
+    [int]$Jobs = [Math]::Min(8, [Math]::Max(1, [Environment]::ProcessorCount -shr 1)),
     [string]$BoxPcXsRoot,
     [string]$VsInstallPath
 )
@@ -9,65 +11,54 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$diagDir = $PSScriptRoot
-$buildDir = Join-Path $diagDir 'build'
-$source = Join-Path $diagDir 'launch_diag.cpp'
 $resolvedRoot = $BoxPcXsRoot
 if (-not $resolvedRoot) { $resolvedRoot = $env:BOXPCXS_ROOT }
-if (-not $resolvedRoot) { $resolvedRoot = Join-Path $diagDir '..\..\boxpcxs' }
+if (-not $resolvedRoot) { $resolvedRoot = Join-Path $PSScriptRoot '..\..\boxpcxs' }
 if (-not (Test-Path -LiteralPath $resolvedRoot -PathType Container)) {
     throw "BoxPCXS root not found: $resolvedRoot"
 }
 $resolvedRoot = (Resolve-Path -LiteralPath $resolvedRoot).ProviderPath
-$auditHeader = Join-Path $resolvedRoot 'page_audit_ring.h'
-$vsHelper = Join-Path $resolvedRoot 'tools\Import-VsDevEnv.ps1'
-foreach ($requiredFile in @($auditHeader, $vsHelper)) {
+$buildHelpers = Join-Path $resolvedRoot 'tools\ModuleBuildCommon.ps1'
+foreach ($requiredFile in @((Join-Path $resolvedRoot 'common\page_audit_ring.h'), $buildHelpers)) {
     if (-not (Test-Path -LiteralPath $requiredFile -PathType Leaf)) {
         throw "Required BoxPCXS file not found: $requiredFile"
     }
 }
 
-$vsArgs = @{ PassThru = $true }
-if ($VsInstallPath) { $vsArgs.VsInstallPath = $VsInstallPath }
-$vsInfo = & $vsHelper @vsArgs
+. $buildHelpers
+$vsInfo = Initialize-BoxPcXsVsEnv -CompatRoot $resolvedRoot -VsInstallPath $VsInstallPath -PassThru
+$linkExe = (Get-Command 'link.exe' -CommandType Application).Source
+$ninjaExe = Resolve-BoxPcXsNinja
+$Jobs = Resolve-BoxPcXsBuildJobs -Jobs $Jobs
+$buildDir = Reset-BoxPcXsBuildDir -BuildDir (Join-Path $PSScriptRoot 'build')
+$prefixBytes = Get-BoxPcXsMsvcDepsPrefixBytes -ClPath $vsInfo.ClPath -CacheDir $buildDir
 
-New-Item -ItemType Directory -Force -Path $buildDir | Out-Null
-if ($Clean) {
-    Get-ChildItem -LiteralPath $buildDir -File | Remove-Item -Force
-}
-
-$exe = Join-Path $buildDir 'launch_diag.exe'
-$pdb = Join-Path $buildDir 'launch_diag.pdb'
-$objectDir = $buildDir.TrimEnd('\') + '\'
-$clArgs = @(
-    '/nologo'
-    '/std:c++20'
-    '/EHsc'
-    '/O2'
-    '/W4'
-    '/WX'
-    '/utf-8'
-    '/Zi'
-    "/I$resolvedRoot"
-    "/Fo$objectDir"
-    "/Fd$pdb"
-    $source
-    '/link'
-    "/OUT:$exe"
-    '/SUBSYSTEM:CONSOLE'
-    'dbghelp.lib'
-    'user32.lib'
+# /Z7 keeps compiler debug records in the tracked object. The linker produces the final PDB.
+$ninjaLines = @(
+    "cl = `"$($vsInfo.ClPath.Replace('$', '$$'))`""
+    "linker = `"$($linkExe.Replace('$', '$$'))`""
+    "cflags = /nologo /showIncludes /std:c++20 /EHsc /O2 /W4 /WX /utf-8 /Z7 /I`"$($resolvedRoot.Replace('$', '$$'))`""
+    ''
+    'rule cxx'
+    '  deps = msvc'
+    '  command = $cl $cflags /Fo$out /c $in'
+    '  description = CXX $in'
+    ''
+    'rule link'
+    '  command = $linker /nologo /SUBSYSTEM:CONSOLE /INCREMENTAL:NO /DEBUG /OUT:launch_diag.exe /PDB:launch_diag.pdb $in dbghelp.lib user32.lib'
+    '  description = LINK launch_diag.exe'
+    ''
+    'build launch_diag.obj: cxx ..\launch_diag.cpp'
+    'build launch_diag.exe | launch_diag.pdb: link launch_diag.obj'
+    ''
+    'default launch_diag.exe'
 )
+Write-BoxPcXsNinjaFileIfChanged -BuildDir $buildDir -Body ($ninjaLines -join "`n") `
+    -MsvcDepsPrefixBytes $prefixBytes -NinjaRequiredVersion '1.7'
 
 $env:BOXPCXS_ROOT = $resolvedRoot
-Write-Host "[diag] Compiling $source -> $exe"
-& $vsInfo.ClPath @clArgs
-if ($LASTEXITCODE -ne 0) {
-    throw "cl.exe failed with exit code $LASTEXITCODE"
+if ($Clean) {
+    # Clean generated outputs through the graph, leaving unrelated diagnostics in the directory alone.
+    Invoke-BoxPcXsNinja -NinjaExe $ninjaExe -BuildDir $buildDir -Jobs $Jobs -Targets @('-t', 'clean', 'launch_diag.exe')
 }
-
-Get-ChildItem -LiteralPath $buildDir -Filter '*.obj' -File | Remove-Item -Force
-Get-ChildItem -LiteralPath $buildDir -Filter '*.ilk' -File | Remove-Item -Force
-
-$built = Get-Item -LiteralPath $exe
-Write-Host ("[diag] Built {0} ({1} bytes)" -f $built.FullName, $built.Length)
+Invoke-BoxPcXsNinja -NinjaExe $ninjaExe -BuildDir $buildDir -Jobs $Jobs -Targets 'launch_diag.exe'

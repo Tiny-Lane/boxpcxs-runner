@@ -13,11 +13,11 @@ from pathlib import Path
 FW_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(FW_ROOT))
 
+from collectors.telemetry_fields import parse_telemetry_text  # noqa: E402
 from reports.report import generate_report, summarize_repeats  # noqa: E402
 from validators.compare_bmp import compare_run_directory  # noqa: E402
 from validators.validate_run import (  # noqa: E402
     compare_with_baseline,
-    parse_telemetry_text,
     validate_stage_outputs,
 )
 
@@ -144,10 +144,26 @@ class BoxPcXsTestFrameworkTests(unittest.TestCase):
             self.assertEqual(val["verdict"], 124)
             (stage / "validation.json").write_text(json.dumps(val), encoding="utf-8")
             (stage / "verdict.txt").write_text("124\n", encoding="ascii")
+            # Archived Active runs used hyphenated names. Preserve their memory and snapshot evidence.
+            (stage / "process-memory.jsonl").write_text(
+                json.dumps({"pid": 1, "private_bytes": 9000}) + "\n"
+                + json.dumps({"pid": 2, "private_bytes": 2000, "working_set_bytes": 1800,
+                              "virtual_bytes": 2700, "cpu_ms": 5.5}) + "\n",
+                encoding="utf-8",
+            )
+            (stage / "telemetry-timeline.jsonl").write_text(
+                json.dumps({"elapsed_ms": 42, "source": "telemetry.txt",
+                            "text": "[pc_compat][frame_stats_all] presents=3"}) + "\n",
+                encoding="utf-8",
+            )
 
             rep = generate_report(run_dir)
-            self.assertEqual(rep["runs"]["xbox-cold"]["status"], "fail")
-            self.assertEqual(rep["runs"]["xbox-cold"]["verdict"], 124)
+            archived = rep["runs"]["xbox-cold"]
+            self.assertEqual(archived["status"], "fail")
+            self.assertEqual(archived["verdict"], 124)
+            self.assertEqual(archived["memory"]["samples"], 1)
+            self.assertEqual(archived["memory"]["peak_private_bytes"], 2000)
+            self.assertEqual(archived["telemetry_snapshots"], 1)
             self.assertTrue((run_dir / "report.md").is_file())
 
     def test_report_renders_arbitrary_structured_fields(self) -> None:
@@ -199,7 +215,7 @@ class BoxPcXsTestFrameworkTests(unittest.TestCase):
             "[pc_compat][compute_subphase] udResolve=4.29ms tblUma=21.70ms nativeRec=33.16ms\n"
             "calls=0 upSync=0(0.00MB) defSync=2047(8.02MB) tbl(scans=67551 bufSrvs=135102) bindless(scans=0 bufSrvs=0) tableOpt(memo=67550 dedup=0 spans=0)\n"
         )
-        parsed = parse_telemetry_text(raw)
+        parsed = parse_telemetry_text(raw, flat=True)
         self.assertEqual(parsed["uma_buffer_refresh"]["upSync"], "0(0.00MB)")
         self.assertEqual(parsed["uma_buffer_refresh"]["defSync"], "2047(8.02MB)")
         self.assertEqual(parsed["uma_buffer_refresh"]["tbl.scans"], 67551)

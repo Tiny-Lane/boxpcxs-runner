@@ -693,15 +693,8 @@ int wmain(int argc, wchar_t** argv)
         }
     }
 
-    // Match boxpcxs runtime compute feature-mask policy (device_pso_creation.cpp /
-    // device_fast_state.cpp) using the shared env gates from scarlett_translated_shader_cache.h.
-    uint32_t runtimeRejectMask = tsc::kRejectFeatureMaskWithStrides & ~tsc::kFeatHalfViews;
-    if (tsc::SlotMemoryOptInEnabledByEnv() || tsc::BvhRaytracingEnabledByEnv()) {
-        runtimeRejectMask &= ~tsc::kFeatSlotMemory;
-    }
-    if (tsc::RootIndexedViewsOptInEnabledByEnv()) {
-        runtimeRejectMask &= ~tsc::kFeatRootIndexedViews;
-    }
+    // Match both runtime compute creation and menu prewarm through the shared mask.
+    constexpr uint32_t runtimeRejectMask = tsc::kTranslatedComputeCreationRejectMask;
     const uint32_t precompileRejectMask = processStaticSamplers
         ? runtimeRejectMask : (runtimeRejectMask | tsc::kFeatStaticSamplers);
     std::unordered_set<std::string> knownCompute;

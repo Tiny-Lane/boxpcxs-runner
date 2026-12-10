@@ -6,10 +6,10 @@ Unified, target-agnostic runner, diagnostic launcher, shader PSO precompiler, an
 
 - `run.ps1` -- single entry point supporting `-Action test | launch | play | precompile | analyze` across `active_demo`, `mapped_title`, and `passive_title` manifests.
 - `mapped/launch_mapped.ps1` -- generic manifest-driven GDKX mapped-package runner (stages a read-only layout onto a temporary subst drive, applies compatibility DLLs, title hooks, shader pack / INI configuration, optional `-NativeHost`, `-Playable` profile, named presets, and `-DryRun`).
-- `diag/build.ps1` -- builds the generic exception/crash diagnostic launcher at `diag/build/launch_diag.exe` (consuming `page_audit_ring.h` from the sibling BoxPCXS tree).
+- `diag/build.ps1` incrementally builds `diag/build/launch_diag.exe` and its PDB using Ninja and the selected BoxPCXS headers. `-Clean` rebuilds the diagnostic outputs and `-BoxPcXsRoot` selects a checkout outside the standard sibling layout.
 - `passive/playtest.py` -- automated playtest orchestrator with Win32 window discovery, PrintWindow capture, process-memory sampling, scheduled live input, and `--manifest` / `--analyze-only` support.
 - `passive/telemetry_analysis.py` -- parses BoxPCXS telemetry timelines and produces structured reports (exec-list subphases, VRAM peak/steady, descriptor pool, UMA/material stats, indirect clamp batching, FSR Xbox counters, phase profile).
-- `pipeline/precompile_shaders/Precompile-Shaders.ps1` -- offline D3D12 `PipelineLibrary` / driver-cache PSO prewarmer (`pipeline/precompile_shaders/build.ps1` builds `precompile_shaders.exe`).
+- `pipeline/precompile_shaders/Precompile-Shaders.ps1` runs Compute and captured Graphics prewarm through the deployed BoxPCXS host when a pack is selected. Normal runs persist the PSO library with one writer. `-NativeHost` and `-Graphics` support isolated driver-cache workers. The standalone tool still handles explicit adapter selection, force rebuild and cache inspection.
 - `runner/`, `collectors/`, `validators/`, `reports/`, `schemas/` -- process isolation, manifest `env_map` binding, structured result & BMP pixel validation, Markdown/JSON reporting, and baseline comparison.
 
 ## Manifest Contract (`schemas/manifest.v1.json`)
@@ -45,7 +45,7 @@ Mapped titles can collect frame telemetry during ordinary play. Set
 python -m unittest discover -s tests -v
 python -m unittest discover -s pipeline/precompile_shaders -p "test_*.py" -v
 
-# Build diagnostic launcher and offline PSO precompiler
+# Build the diagnostic launcher and optional standalone PSO tool
 pwsh -NoProfile -File diag/build.ps1
 pwsh -NoProfile -File pipeline/precompile_shaders/build.ps1
 
@@ -60,8 +60,11 @@ pwsh -NoProfile -File run.ps1 -Manifest path/to/runner-manifest.json -Action lau
 pwsh -NoProfile -File run.ps1 -Manifest path/to/runner-manifest.json -Action test -NativeHost -Duration 150
 pwsh -NoProfile -File run.ps1 -Manifest path/to/runner-manifest.json -Action analyze -AnalyzeDir path/to/verify_dir
 
-# Run offline PSO precompilation using manifest defaults
-pwsh -NoProfile -File run.ps1 -Manifest path/to/runner-manifest.json -Action precompile -NativeHost -PrecompileArgs @('-KnownCompute', '-Processes', '4')
+# Persist Compute and captured Graphics PSOs using the deployed runtime
+pwsh -NoProfile -File run.ps1 -Manifest path/to/runner-manifest.json -Action precompile
+
+# Warm the driver cache with observed Compute identities across four workers
+& ./run.ps1 -Manifest path/to/runner-manifest.json -Action precompile -NativeHost -PrecompileArgs @('-KnownCompute', '-Processes', '4')
 ```
 
 ## Further Documentation
@@ -74,4 +77,4 @@ pwsh -NoProfile -File run.ps1 -Manifest path/to/runner-manifest.json -Action pre
 - [Tiny-Lane/boxpcxs](https://github.com/Tiny-Lane/boxpcxs) -- generic C++20 Xbox Series X|S (Scarlett / GDKX) to Windows x64 runtime compatibility layer
 - [Tiny-Lane/xbox-voxel-demo](https://github.com/Tiny-Lane/xbox-voxel-demo) -- pure Windows/Xbox Scarlett deterministic 3D voxel workload and stress benchmark
 - [Tiny-Lane/xbox-voxel-demo-runner](https://github.com/Tiny-Lane/xbox-voxel-demo-runner) -- declarative `runner-manifest.json` and cooperative `BoxPcXsTitleHooksV1` adapter for `xbox-voxel-demo`
-- [Tiny-Lane/vicebox](https://github.com/Tiny-Lane/vicebox) -- Americas (`game_scarlett_master.exe` v1.0.2.1) runtime hooks (`BoxPcXsTitleHooksV1`), WPF launcher GUI, and isolated GPL-3.0 offline `PCSHPK01` shader transcoder
+- [Tiny-Lane/vicebox](https://github.com/Tiny-Lane/vicebox) -- Americas (`game_scarlett_master.exe` v1.0.2.1) runtime hooks (`BoxPcXsTitleHooksV1`), WPF launcher GUI, and title manifest

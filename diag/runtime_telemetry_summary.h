@@ -2,31 +2,12 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <cstdio>
-#include <map>
+#include <initializer_list>
 #include <ostream>
 #include <string>
 #include <string_view>
-#include <utility>
 
 namespace runtime_telemetry {
-
-struct GraphicsCounters {
-    std::uint64_t bindPso0xC8{};
-    std::uint64_t bindRoot0x110{};
-    std::uint64_t nativeCloseCalls{};
-    std::uint64_t nativeCloseOk{};
-    std::uint64_t nativeCloseHrFailed{};
-    std::uint64_t nativeCloseRecordingFailed{};
-    std::uint64_t unsupportedCloseCalls{};
-    std::uint64_t executeCalls{};
-    std::uint64_t executeOk{};
-    std::uint64_t presentCalls{};
-    std::uint64_t presentWithPlanes{};
-    std::uint64_t presentOk{};
-    std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint64_t> nativeCloseStatuses;
-    std::map<std::uint32_t, std::uint64_t> unsupportedCloseStatuses;
-};
 
 struct AudioCounters {
     std::uint64_t totalLines{};
@@ -86,39 +67,6 @@ inline bool ParseDecimalAfter(std::wstring_view text, std::wstring_view key, std
     }
     value = parsed;
     return true;
-}
-
-inline bool ParseHex32After(std::wstring_view text, std::wstring_view key, std::uint32_t& value) noexcept {
-    const auto pos = text.find(key);
-    if (pos == std::wstring_view::npos) return false;
-    size_t index = pos + key.size();
-    if (index + 2 <= text.size() && text[index] == L'0' &&
-        (text[index + 1] == L'x' || text[index + 1] == L'X')) {
-        index += 2;
-    }
-    if (index >= text.size()) return false;
-    std::uint64_t parsed{};
-    size_t digits = 0;
-    while (index < text.size()) {
-        const wchar_t ch = text[index];
-        unsigned nibble{};
-        if (ch >= L'0' && ch <= L'9') nibble = static_cast<unsigned>(ch - L'0');
-        else if (ch >= L'a' && ch <= L'f') nibble = static_cast<unsigned>(ch - L'a' + 10);
-        else if (ch >= L'A' && ch <= L'F') nibble = static_cast<unsigned>(ch - L'A' + 10);
-        else break;
-        if (++digits > 8u) return false;
-        parsed = (parsed << 4u) | nibble;
-        ++index;
-    }
-    if (digits == 0u) return false;
-    value = static_cast<std::uint32_t>(parsed);
-    return true;
-}
-
-inline std::wstring FormatHex32(std::uint32_t value) {
-    wchar_t buffer[16]{};
-    swprintf_s(buffer, L"0x%08X", static_cast<unsigned>(value));
-    return buffer;
 }
 
 inline bool IsClzeroDelimiter(wchar_t ch) noexcept {
@@ -192,6 +140,34 @@ inline bool ParseTokenAfter(std::wstring_view text, std::wstring_view key, std::
         return true;
     }
     return false;
+}
+
+inline void WriteFileGraphicsSummary(std::wostream& log, std::wstring_view text) {
+    // Use cumulative counters published by the runtime. Debug strings sample calls and
+    // can be suppressed entirely, so their frequency cannot measure recorded work.
+    bool wroteCounter = false;
+    const auto appendSection = [&](std::wstring_view prefix, std::initializer_list<std::wstring_view> keys) {
+        const auto start = text.rfind(prefix);
+        if (start == std::wstring_view::npos) return;
+        const auto body = text.substr(start + prefix.size());
+        const auto newline = body.find(L'\n');
+        if (newline == std::wstring_view::npos) return; // The 64 KiB read can cut a line.
+        const auto row = body.substr(0, newline);
+        std::wstring value;
+        for (const auto key : keys) {
+            if (!ParseTokenAfter(row, key, value) || value.find_first_not_of(L"0123456789") != std::wstring::npos) {
+                continue;
+            }
+            if (!wroteCounter) log << L"TELEMETRY_GRAPHICS";
+            wroteCounter = true;
+            log << L' ' << key << value;
+        }
+    };
+    appendSection(L"[pc_compat][frame_stats_all] ", {L"presents="});
+    appendSection(L"[pc_compat][cmdlist_counters] ", {L"closes=", L"close_fail=", L"rec_fail="});
+    appendSection(L"[pc_compat][recording_workload] ",
+                  {L"nativeGfxDirect=", L"nativeCsTotal=", L"nativeGfxIndirectChunks=", L"nativeCsIndirectChunks="});
+    if (wroteCounter) log << L'\n';
 }
 
 inline std::wstring InferHotpatchIsa(std::wstring_view detail) {
@@ -283,57 +259,6 @@ public:
             return;
         }
 
-        if (!Contains(line, L"[pc_compat] Scarlett ")) return;
-
-        if (Contains(line, L"[pc_compat] Scarlett native Close ")) {
-            ++graphics_.nativeCloseCalls;
-            std::uint32_t hr{};
-            std::uint32_t recording{};
-            const bool hasHr = ParseHex32After(line, L"hr=", hr);
-            const bool hasRec = ParseHex32After(line, L"recording=", recording);
-            if (hasHr && hasRec) {
-                ++graphics_.nativeCloseStatuses[{hr, recording}];
-                if (hr == 0u && recording == 0u) ++graphics_.nativeCloseOk;
-                if (hr != 0u) ++graphics_.nativeCloseHrFailed;
-                if (recording != 0u) ++graphics_.nativeCloseRecordingFailed;
-            }
-            return;
-        }
-        if (Contains(line, L"[pc_compat] Scarlett command list Close -> ")) {
-            ++graphics_.unsupportedCloseCalls;
-            std::uint32_t status{};
-            if (ParseHex32After(line, L"Close -> ", status)) {
-                ++graphics_.unsupportedCloseStatuses[status];
-            }
-            return;
-        }
-        if (Contains(line, L"[pc_compat] Scarlett PresentX planes=")) {
-            ++graphics_.presentCalls;
-            std::uint64_t planes{}, resources{};
-            if (ParseDecimalAfter(line, L"planes=", planes) &&
-                ParseDecimalAfter(line, L"resources=", resources) &&
-                planes >= 1u && resources >= 1u) {
-                ++graphics_.presentWithPlanes;
-            }
-            return;
-        }
-        if (Contains(line, L"[pc_compat] Scarlett PresentX -> 0x00000000")) {
-            ++graphics_.presentOk;
-            return;
-        }
-        if (Contains(line, L"[pc_compat] Scarlett ExecuteCommandListsX ")) {
-            ++graphics_.executeCalls;
-            if (Contains(line, L"-> 0x00000000")) ++graphics_.executeOk;
-            return;
-        }
-        if (Contains(line, L"[pc_compat] Scarlett graphics bind 0xC8 ")) {
-            ++graphics_.bindPso0xC8;
-            return;
-        }
-        if (Contains(line, L"[pc_compat] Scarlett graphics bind 0x110 ")) {
-            ++graphics_.bindRoot0x110;
-            return;
-        }
     }
 
     void RecordRunnerClzeroEmulated(std::uint64_t linesCleared) noexcept {
@@ -344,60 +269,11 @@ public:
         ++clzero_.runnerVehForwarded;
     }
 
-    const GraphicsCounters& Graphics() const noexcept { return graphics_; }
     const AudioCounters& Audio() const noexcept { return audio_; }
     const ClzeroCounters& Clzero() const noexcept { return clzero_; }
 
-    std::wstring FormatNativeCloseStatusPairs() const {
-        if (graphics_.nativeCloseStatuses.empty()) return L"none";
-        std::wstring out;
-        for (const auto& [pair, count] : graphics_.nativeCloseStatuses) {
-            if (!out.empty()) out.push_back(L',');
-            out += FormatHex32(pair.first);
-            out.push_back(L'/');
-            out += FormatHex32(pair.second);
-            out.push_back(L':');
-            out += std::to_wstring(count);
-        }
-        return out;
-    }
-
-    std::wstring FormatUnsupportedCloseStatuses() const {
-        if (graphics_.unsupportedCloseStatuses.empty()) return L"none";
-        std::wstring out;
-        for (const auto& [status, count] : graphics_.unsupportedCloseStatuses) {
-            if (!out.empty()) out.push_back(L',');
-            out += FormatHex32(status);
-            out.push_back(L':');
-            out += std::to_wstring(count);
-        }
-        return out;
-    }
-
     void WriteSummary(std::wostream& log) const {
-        log << std::dec
-            << L"RUNTIME_COUNTERS graphics"
-            << L" bind_pso=" << graphics_.bindPso0xC8
-            << L" bind_root=" << graphics_.bindRoot0x110
-            << L" native_close=" << graphics_.nativeCloseCalls
-            << L" native_close_ok=" << graphics_.nativeCloseOk
-            << L" native_close_hr_fail=" << graphics_.nativeCloseHrFailed
-            << L" native_close_rec_fail=" << graphics_.nativeCloseRecordingFailed
-            << L" unsupported_close=" << graphics_.unsupportedCloseCalls
-            << L" execute=" << graphics_.executeCalls
-            << L" execute_ok=" << graphics_.executeOk
-            << L" present=" << graphics_.presentCalls
-            << L" present_planes=" << graphics_.presentWithPlanes
-            << L" present_ok=" << graphics_.presentOk
-            << L'\n';
-
-        log << L"RUNTIME_COUNTERS close_statuses"
-            << L" distinct_native_pairs=" << graphics_.nativeCloseStatuses.size()
-            << L" native_close_pairs=" << FormatNativeCloseStatusPairs()
-            << L" distinct_unsupported=" << graphics_.unsupportedCloseStatuses.size()
-            << L" unsupported_close=" << FormatUnsupportedCloseStatuses()
-            << L'\n';
-
+        log << std::dec;
         log << L"RUNTIME_COUNTERS audio"
             << L" lines=" << audio_.totalLines
             << L" acphal_lines=" << audio_.acpHalLines
@@ -438,7 +314,6 @@ public:
     }
 
 private:
-    GraphicsCounters graphics_{};
     AudioCounters audio_{};
     ClzeroCounters clzero_{};
 };

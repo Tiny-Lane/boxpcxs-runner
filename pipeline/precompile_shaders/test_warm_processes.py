@@ -1,19 +1,20 @@
 """Regression tests for the worker completion protocol (no GPU required)."""
 import os
 from pathlib import Path
-import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest import mock
 from warm_processes import (
-    compute_pack_fingerprint,
+    load_pack_plan,
+    main,
     parse_host_results,
     parse_results,
     resolve_graphics_warm_dir,
     run_host_batch,
     select_graphics_records,
+    wait_for_persistent_host,
 )
 
 A = "a" * 64
@@ -64,7 +65,7 @@ class WorkerReportTests(unittest.TestCase):
     def test_duplicate_request_rejected(self):
         self.assertFalse(parse_results(R, [A, A, B]))
 
-    def test_host_batch_strips_psolib_and_manifest_env(self):
+    def test_host_batch_strips_psolib_env(self):
         captured = {}
 
         def fake_run(cmd, cwd, env, capture_output, text, errors, timeout):
@@ -76,7 +77,6 @@ class WorkerReportTests(unittest.TestCase):
 
         inherited = {
             "PC_COMPAT_D3D12_HOST_PREWARM_PSOLIB": "1",
-            "PC_COMPAT_D3D12_HOST_PREWARM_MANIFEST": "stale.txt",
         }
         with mock.patch.dict(os.environ, inherited, clear=False), \
                 mock.patch("warm_processes.subprocess.run", side_effect=fake_run):
@@ -87,7 +87,6 @@ class WorkerReportTests(unittest.TestCase):
         self.assertEqual(results, {A: ("warmed", 2.5), B: ("warmed", 3.0)})
         self.assertIsNone(cpu)
         self.assertNotIn("PC_COMPAT_D3D12_HOST_PREWARM_PSOLIB", captured["env"])
-        self.assertNotIn("PC_COMPAT_D3D12_HOST_PREWARM_MANIFEST", captured["env"])
         self.assertNotIn("PC_COMPAT_D3D12_HOST_PREWARM_GPR_SOURCE_DIR", captured["env"])
         self.assertNotIn("PC_COMPAT_D3D12_HOST_PREWARM_REKEY", captured["env"])
         self.assertEqual(captured["env"]["PC_COMPAT_D3D12_ASYNC_PSO_WORKERS"], "2")
@@ -119,174 +118,133 @@ class WorkerReportTests(unittest.TestCase):
             self.assertEqual(captured["env"]["PC_COMPAT_D3D12_HOST_PREWARM_GPR_SOURCE_DIR"], str(src_dir.resolve()))
             self.assertEqual(captured["env"]["PC_COMPAT_D3D12_HOST_PREWARM_REKEY"], "1")
 
+    def test_persistent_host_batch_honors_cache_dir_and_accepts_cache_hit(self):
+        def fake_run(cmd, cwd, env, capture_output, text, errors, timeout):
+            self.assertEqual(env["PC_COMPAT_D3D12_HOST_PREWARM_PSOLIB"], "1")
+            self.assertEqual(env["PC_COMPAT_D3D12_PSO_CACHE_DIR"], str(Path("cache").resolve()))
+            Path(cmd[3]).with_suffix(".txt.result").write_text(
+                host_report(R.replace("warmed", "cached", 1)), encoding="ascii")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
 
-def _write_minimal_pack(path, sha_byte=0x11):
-    """Build a minimal valid PCSHPK01 pack with one index entry."""
-    index_offset = 48
-    payload_offset = 48 + 68
-    payload = b"\x00" * 32
-    header = (
-        b"PCSHPK01"
-        + struct.pack("<5I4x2Q", 1, 1, 0x2003, 0, 0, index_offset, payload_offset)
-    )
-    entry = bytes([sha_byte]) * 32 + b"\x00" * 16 + struct.pack("<2IQI", 0, 0, payload_offset, len(payload))
-    path.write_bytes(header + entry + payload)
+        with mock.patch("warm_processes.subprocess.run", side_effect=fake_run):
+            results, _ = run_host_batch(Path("pack.pcshp"), [A, B], timeout=30, jobs=2,
+                                        host_exe=Path("boxpcxs-host.exe"), cache_dir=Path("cache"),
+                                        persist_library=True)
+        self.assertEqual(results, {A: ("cached", 2.5), B: ("warmed", 3)})
+
+    def test_persistent_stage_keeps_one_host_beyond_driver_batch_limit(self):
+        with tempfile.TemporaryDirectory() as td:
+            host = Path(td) / "boxpcxs-host.exe"
+            host.touch()
+            pack_targets = {f"{i:064x}": (i + 1, False) for i in range(41)}
+            args = ["warm_processes.py", "--host-exe", str(host), "--pack", "pack.pcshp",
+                    "--processes", "1", "--persist-library"]
+
+            def run_batch(pack, targets, timeout, jobs, executable, *mode, progress, **options):
+                self.assertEqual(set(targets), set(pack_targets))
+                self.assertTrue(options["persist_library"])
+                for sha in targets:
+                    progress(sha, ("cached", 0))
+                return {sha: ("cached", 0) for sha in targets}, None
+
+            with mock.patch.object(sys, "argv", args), \
+                    mock.patch("warm_processes.load_pack_plan", return_value=(17, pack_targets)), \
+                    mock.patch("warm_processes.run_host_batch", side_effect=run_batch) as worker, \
+                    mock.patch("builtins.print") as emit:
+                self.assertEqual(main(), 0)
+            worker.assert_called_once()
+            self.assertTrue(emit.call_args.args[0].startswith("Summary: total=41 compiled=0 driver_warmed=0 cached=41"))
+
+    def test_native_progress_reads_flushed_rows_until_child_exits(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            report = root / "targets.txt.result"
+            rows = []
+            child = wait_for_persistent_host(
+                [sys.executable, "-c", "import pathlib, sys, time; "
+                 "pathlib.Path(sys.argv[1]).write_text(sys.argv[2], encoding='ascii'); time.sleep(.35)",
+                 str(report), host_report()], root, os.environ.copy(), 5, report,
+                lambda sha, state: rows.append((sha, state)))
+            self.assertEqual(child.returncode, 0)
+            self.assertEqual(rows, [(A, ("warmed", 2.5)), (B, ("warmed", 3.0))])
+
+
+class NativePackPlanTests(unittest.TestCase):
+    def _load_report(self, text):
+        def fake_run(cmd, cwd, check, timeout):
+            self.assertEqual(cmd[1], "warm-list")
+            self.assertEqual(Path(cmd[2]).name, "shaders.pcshp")
+            Path(cmd[3]).write_text(text, encoding="ascii")
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch("warm_processes.subprocess.run", side_effect=fake_run):
+            return load_pack_plan(Path("boxpcxs-host.exe"), Path("shaders.pcshp"), 3)
+
+    def test_native_plan_validates_index_without_python_pack_decoder(self):
+        fp, targets = self._load_report(f"PACK_FINGERPRINT 17\nTARGET {A} 42 0\nTARGET {B} 60 1\n")
+        self.assertEqual(fp, 17)
+        self.assertEqual(targets, {A: (42, False), B: (60, True)})
+
+    def test_rejects_invalid_or_duplicate_targets(self):
+        for report in ("PACK_FINGERPRINT 0\n", f"PACK_FINGERPRINT 1\nTARGET {A} 0 0\n",
+                       f"PACK_FINGERPRINT 1\nTARGET {A} 42 2\n",
+                       f"PACK_FINGERPRINT 1\nTARGET {A} 42 0\nTARGET {A} 43 0\n"):
+            with self.subTest(report=report), self.assertRaises(ValueError):
+                self._load_report(report)
 
 
 class GraphicsWarmDirResolutionTests(unittest.TestCase):
-    def test_exact_pack_fingerprint_beats_stale_active_pointer(self):
+    def test_exact_pack_fingerprint_beats_legacy_active_pointer(self):
         with tempfile.TemporaryDirectory() as td:
             cache = Path(td)
-            pack_a = cache / "shaders.pcshp"
-            _write_minimal_pack(pack_a, sha_byte=0x22)
-            fp = compute_pack_fingerprint(pack_a)
-            self.assertIsNotNone(fp)
-
             root = cache / "warm_graphics_v1"
             stale_dir = root / "pack_0000000000000001"
-            exact_dir = root / f"pack_{fp:016x}"
+            exact_dir = root / "pack_0000000000000011"
             stale_dir.mkdir(parents=True)
-            exact_dir.mkdir(parents=True)
+            exact_dir.mkdir()
             (stale_dir / f"{A}.gpr").write_bytes(b"stale")
             (exact_dir / f"{B}.gpr").write_bytes(b"exact")
-            (root / "shaders.pcshp.active").write_text("pack_0000000000000001\n", encoding="ascii")
+            (root / f"{A}.gpr").write_bytes(b"flat")
+            (root / "shaders.pcshp.active").write_text(stale_dir.name, encoding="ascii")
 
-            self.assertEqual(resolve_graphics_warm_dir(cache, pack_a), exact_dir)
-            self.assertEqual(select_graphics_records(cache, pack_path=pack_a), [(B, 5)])
+            self.assertEqual(resolve_graphics_warm_dir(cache, 17), exact_dir)
+            self.assertEqual(select_graphics_records(cache, fingerprint=17), [(B, 5)])
+            self.assertEqual(select_graphics_records(cache, fingerprint=23), [])
 
-    def test_pack_isolation_rejects_unrelated_pack_mtime_fallback(self):
-        with tempfile.TemporaryDirectory() as td:
-            cache = Path(td)
-            pack_b = cache / "shaders_b.pcshp"
-            _write_minimal_pack(pack_b, sha_byte=0x33)
-
-            root = cache / "warm_graphics_v1"
-            other_pack_dir = root / "pack_deadbeefcafebabe"
-            other_pack_dir.mkdir(parents=True)
-            (other_pack_dir / f"{A}.gpr").write_bytes(b"other")
-
-            self.assertEqual(select_graphics_records(cache, pack_path=pack_b), [])
-            # Synthetic non-existent pack path also must not leak another pack's dir.
-            self.assertEqual(select_graphics_records(cache, pack_path=cache / "missing.pcshp"), [])
-
-    def test_ignores_legacy_active_pointer_and_flat_gpr_files(self):
+    def test_cold_start_does_not_scan_without_fingerprint(self):
         with tempfile.TemporaryDirectory() as td:
             cache = Path(td)
             root = cache / "warm_graphics_v1"
-            sub = root / "pack_1234567890abcdef"
-            sub.mkdir(parents=True)
-            (sub / f"{A}.gpr").write_bytes(b"active")
-            (root / "synthetic.pcshp.active").write_text("pack_1234567890abcdef\n", encoding="ascii")
-
-            # Unreadable/synthetic pack path must not use legacy .active pointers.
-            self.assertEqual(
-                select_graphics_records(cache, pack_path=cache / "synthetic.pcshp"),
-                [],
-            )
-            # Legacy flat .gpr files must be ignored when pack_<fp> does not exist.
-            pack_c = cache / "shaders_c.pcshp"
-            _write_minimal_pack(pack_c, sha_byte=0x44)
-            fp_c = compute_pack_fingerprint(pack_c)
-            self.assertIsNotNone(fp_c)
-            (root / f"{B}.gpr").write_bytes(b"flat")
-            self.assertEqual(resolve_graphics_warm_dir(cache, pack_c), root / f"pack_{fp_c:016x}")
-            self.assertEqual(select_graphics_records(cache, pack_path=pack_c), [])
-
-    def test_list_graphics_targets_cli(self):
-        with tempfile.TemporaryDirectory() as td:
-            cache = Path(td)
-            pack_a = cache / "shaders.pcshp"
-            _write_minimal_pack(pack_a, sha_byte=0x55)
-            fp = compute_pack_fingerprint(pack_a)
-            exact_dir = cache / "warm_graphics_v1" / f"pack_{fp:016x}"
-            exact_dir.mkdir(parents=True)
-            (exact_dir / f"{B}.gpr").write_bytes(b"1")
-            (exact_dir / f"{A}.gpr").write_bytes(b"2")
-            (exact_dir / "not_a_sha.gpr").write_bytes(b"3")
-
-            script = Path(__file__).resolve().parent / "warm_processes.py"
-            proc = subprocess.run(
-                [sys.executable, str(script), "--list-graphics-targets",
-                 "--out-dir", str(cache), "--pack", str(pack_a)],
-                capture_output=True, text=True, check=True,
-            )
-            self.assertEqual(proc.stdout.splitlines(), [A, B])
-
-    def test_select_graphics_records_explicit_gpr_source_dir(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            src = root / "v3_gprs"
-            dst = root / "isolated_dst"
-            src.mkdir()
-            dst.mkdir()
-            (src / f"{B}.gpr").write_bytes(b"11")
-            (src / f"{A}.gpr").write_bytes(b"222")
-            pack_new = root / "shaders_wave3.pcshp"
-            _write_minimal_pack(pack_new, sha_byte=0x77)
-            self.assertEqual(
-                select_graphics_records(dst, pack_path=pack_new, gpr_source_dir=src),
-                [(A, 3), (B, 2)],
-            )
-            # Without explicit gpr_source_dir, isolated dst stays empty (no leak).
-            self.assertEqual(select_graphics_records(dst, pack_path=pack_new), [])
-
-    def test_unified_no_fingerprint_policy_cold_start_missing_and_omitted_pack(self):
-        with tempfile.TemporaryDirectory() as td:
-            cache = Path(td)
-            root = cache / "warm_graphics_v1"
-            # Cold-start: warm_graphics_v1 does not exist yet.
-            self.assertIsNone(resolve_graphics_warm_dir(cache, None))
-            self.assertEqual(select_graphics_records(cache, pack_path=None), [])
-
-            # Even when unrelated pack_* subdirs, legacy flat *.gpr, AND a
-            # populated warm_graphics_v1/pack_unresolved sentinel dir exist on
-            # disk, omitted/missing/corrupt/zero-fp packs must return None / [].
             other = root / "pack_deadbeefcafebabe"
             other.mkdir(parents=True)
             (other / f"{A}.gpr").write_bytes(b"other")
             (root / f"{B}.gpr").write_bytes(b"flat")
-            populated_sentinel = root / "pack_unresolved"
-            populated_sentinel.mkdir(parents=True)
-            (populated_sentinel / f"{A}.gpr").write_bytes(b"sentinel")
-            corrupt = cache / "corrupt.pcshp"
-            corrupt.write_bytes(b"NOTAPACK")
-            valid_pack = cache / "valid.pcshp"
-            _write_minimal_pack(valid_pack, sha_byte=0x88)
-            valid_fp = compute_pack_fingerprint(valid_pack)
-            self.assertIsNotNone(valid_fp)
-            valid_dir = root / f"pack_{valid_fp:016x}"
-            valid_dir.mkdir(parents=True)
-            (valid_dir / f"{B}.gpr").write_bytes(b"valid12")
+            sentinel = root / "pack_unresolved"
+            sentinel.mkdir()
+            (sentinel / f"{B}.gpr").write_bytes(b"sentinel")
+            for fingerprint in (None, 0):
+                self.assertIsNone(resolve_graphics_warm_dir(cache, fingerprint))
+                self.assertEqual(select_graphics_records(cache, fingerprint=fingerprint), [])
 
-            for candidate in (None, cache / "missing.pcshp", corrupt):
-                with self.subTest(pack_path=candidate):
-                    self.assertIsNone(resolve_graphics_warm_dir(cache, candidate))
-                    self.assertEqual(select_graphics_records(cache, pack_path=candidate), [])
+            # Explicit cross-pack replay reads exactly its supplied directory.
+            self.assertEqual(select_graphics_records(cache, gpr_source_dir=other), [(A, 5)])
 
-            # Zero-fingerprint pack must also return None / [] (never enumerate sentinel).
-            with mock.patch("warm_processes.compute_pack_fingerprint", return_value=0):
-                self.assertIsNone(resolve_graphics_warm_dir(cache, valid_pack))
-                self.assertEqual(select_graphics_records(cache, pack_path=valid_pack), [])
-
-            # Exact valid fingerprint selects only its own pack_<fp> records.
-            self.assertEqual(resolve_graphics_warm_dir(cache, valid_pack), valid_dir)
-            self.assertEqual(select_graphics_records(cache, pack_path=valid_pack), [(B, 7)])
-
-            # Explicit gpr_source_dir remains supported for offline direct reads.
-            self.assertEqual(select_graphics_records(cache, pack_path=None, gpr_source_dir=other), [(A, 5)])
-            self.assertEqual(select_graphics_records(None, pack_path=None, gpr_source_dir=other), [(A, 5)])
-
-            script = Path(__file__).resolve().parent / "warm_processes.py"
-            proc_omitted = subprocess.run(
-                [sys.executable, str(script), "--list-graphics-targets", "--out-dir", str(cache)],
-                capture_output=True, text=True, check=True,
-            )
-            self.assertEqual(proc_omitted.stdout.splitlines(), [])
-            proc_explicit = subprocess.run(
-                [sys.executable, str(script), "--list-graphics-targets", "--gpr-source-dir", str(other)],
-                capture_output=True, text=True, check=True,
-            )
-            self.assertEqual(proc_explicit.stdout.splitlines(), [A])
+    def test_list_with_pack_reads_exact_native_fingerprint(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            directory = root / "warm_graphics_v1" / "pack_0000000000000011"
+            directory.mkdir(parents=True)
+            (directory / f"{B}.gpr").write_bytes(b"b")
+            (directory / f"{A}.gpr").write_bytes(b"a")
+            (directory / "not_a_sha.gpr").write_bytes(b"x")
+            args = ["warm_processes.py", "--list-graphics-targets", "--out-dir", str(root),
+                    "--pack", "shaders.pcshp", "--host-exe", "boxpcxs-host.exe"]
+            with mock.patch.object(sys, "argv", args), \
+                    mock.patch("warm_processes.load_pack_plan", return_value=(17, {})) as load, \
+                    mock.patch("builtins.print") as emit:
+                self.assertEqual(main(), 0)
+            load.assert_called_once_with(Path("boxpcxs-host.exe"), Path("shaders.pcshp"), 180)
+            self.assertEqual(emit.call_args_list, [mock.call(A), mock.call(B)])
 
 
 if __name__ == "__main__":

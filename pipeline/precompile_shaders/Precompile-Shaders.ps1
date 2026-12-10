@@ -21,6 +21,7 @@ param(
     [switch]$StaticOnly,
     [switch]$NativeHost,
     [string]$BoxPcXsRoot,
+    [string]$RuntimeBin,
     [switch]$Graphics,
     [string]$GprSourceDir,
     [ValidateRange(0, 2147483647)]
@@ -44,13 +45,6 @@ if ($Graphics) {
     if ($Jobs -gt 1) { throw 'Graphics workers compile serially within each independent process; use -Processes.' }
     $NativeHost = $true
 }
-if ($Jobs -le 0) {
-    # Native-host parallelism comes primarily from independent processes.
-    # Do not multiply the default CPU worker count by every child.
-    $Jobs = if ($NativeHost) { 1 } else {
-        [Math]::Clamp([int][Math]::Floor([Environment]::ProcessorCount / 2), 2, 32)
-    }
-}
 
 $toolDir = $PSScriptRoot
 $buildScript = Join-Path $toolDir 'build.ps1'
@@ -59,10 +53,61 @@ $srcPath = Join-Path $toolDir 'precompile_shaders.cpp'
 $d3dRoot = $BoxPcXsRoot
 if (-not $d3dRoot) { $d3dRoot = $env:BOXPCXS_ROOT }
 if (-not $d3dRoot) { $d3dRoot = Join-Path $toolDir '..\..\..\boxpcxs' }
-if (-not (Test-Path -LiteralPath $d3dRoot -PathType Container)) {
-    throw "BoxPCXS root not found: $d3dRoot"
+$d3dRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($d3dRoot)
+
+# Normal precompile uses the runtime binaries. Keep the standalone CLI for
+# its adapter, force, inspect and build-only diagnostic workflows.
+$standaloneOnly = $BuildOnly -or $RebuildTool -or $Force -or $ForceSave -or $Inspect -or
+    $IncludeStaticSamplers -or $Warp -or $Adapter -ge 0
+if (-not $PackPath -and $env:PC_COMPAT_D3D12_TRANSLATED_SHADER_PACK) {
+    $PackPath = $env:PC_COMPAT_D3D12_TRANSLATED_SHADER_PACK
 }
-$d3dRoot = (Resolve-Path -LiteralPath $d3dRoot).ProviderPath
+if (($NativeHost -and -not $BuildOnly) -or ($PackPath -and -not $standaloneOnly)) {
+    if ($standaloneOnly) { throw 'Native prewarm does not support the standalone diagnostic switches.' }
+    if (-not $PackPath) { throw 'Native prewarm requires -PackPath.' }
+    $nativeBin = if ($RuntimeBin) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RuntimeBin) }
+        else { Join-Path $d3dRoot 'bin' }
+    $hostExe = Join-Path $nativeBin 'boxpcxs-host.exe'
+    if (-not (Test-Path -LiteralPath $hostExe -PathType Leaf) -or
+        -not (Test-Path -LiteralPath (Join-Path $nativeBin 'd3d12_xs.dll') -PathType Leaf)) {
+        throw "Build and deploy boxpcxs-host.exe and d3d12_xs.dll before prewarming: $nativeBin"
+    }
+    $persistLibrary = -not $NativeHost -and -not $WarmDriverCache -and $Processes -eq 0
+    $workerLimit = [Math]::Clamp(([Environment]::ProcessorCount -shr 1), 1, 8)
+    if ($Processes -eq 0) {
+        $Processes = if ($persistLibrary) { 1 } else { [Math]::Min(4, $workerLimit) }
+    }
+    if ($Jobs -eq 0) {
+        $Jobs = if ($Graphics) { 1 } else { [Math]::Max(1, [int][Math]::Floor($workerLimit / $Processes)) }
+    }
+    if ($Jobs * $Processes -gt $workerLimit) { throw "Total prewarm job budget is $workerLimit workers." }
+    $workerArgs = @('--host-exe', $hostExe, '--pack', $PackPath, '--host-jobs', $Jobs.ToString(),
+        '--processes', $Processes.ToString(), '--batch-size', $BatchSize.ToString(), '--timeout', $BatchTimeout.ToString())
+    if ($OutDir) { $workerArgs += @('--out-dir', $OutDir) }
+    if ($Graphics) { $workerArgs += '--graphics' }
+    if ($GprSourceDir) { $workerArgs += @('--gpr-source-dir', $GprSourceDir) }
+    if ($persistLibrary) { $workerArgs += '--persist-library' }
+    if ($KnownCompute) { $workerArgs += '--known-compute' }
+    if ($StaticOnly) { $workerArgs += '--static-only' }
+    if ($StartIndex -gt 0) { $workerArgs += @('--start-index', $StartIndex.ToString()) }
+    if ($Limit -gt 0) { $workerArgs += @('--limit', $Limit.ToString()) }
+    if ($MaxRecordBytes -gt 0) { $workerArgs += @('--max-record-bytes', $MaxRecordBytes.ToString()) }
+    $controller = Join-Path $toolDir 'warm_processes.py'
+    & python $controller @workerArgs
+    $code = $LASTEXITCODE
+    # A normal GUI/CLI request warms both stages. Graphics is replayed only
+    # for this pack's captured records; explicit compute filters stay compute-only.
+    if ($code -eq 0 -and $persistLibrary -and -not ($KnownCompute -or $StaticOnly -or
+        $StartIndex -gt 0 -or $Limit -gt 0 -or $MaxRecordBytes -gt 0)) {
+        Write-Host 'Starting captured Graphics PSO prewarm...'
+        $workerArgs[[Array]::IndexOf($workerArgs, '--host-jobs') + 1] = '1'
+        & python $controller @workerArgs --graphics --skip-missing-graphics
+        $code = $LASTEXITCODE
+    }
+    exit $code
+}
+
+if ($Jobs -le 0) { $Jobs = [Math]::Clamp(([Environment]::ProcessorCount -shr 1), 1, 8) }
 if (-not (Test-Path -LiteralPath (Join-Path $d3dRoot 'd3d12_xs\scarlett_translated_shader_cache.h') -PathType Leaf)) {
     throw "BoxPCXS source tree is incomplete: $d3dRoot"
 }
@@ -97,7 +142,7 @@ if (-not $needsBuild) {
     }
 }
 
-if ($needsBuild -and -not $Graphics) {
+if ($needsBuild) {
     & $buildScript -BoxPcXsRoot $d3dRoot
     if ($LASTEXITCODE -ne 0) {
         throw "precompile_shaders build failed with exit code $LASTEXITCODE"
@@ -155,7 +200,6 @@ if ($Quiet) {
     $cliArgs += '--quiet'
 }
 
-if ($NativeHost -and $Processes -eq 0) { $Processes = 4 }
 if ($Processes -gt 0) {
     if ($Force -or $ForceSave -or $IncludeStaticSamplers -or $Inspect) {
         throw 'Independent driver-cache workers cannot write or inspect the shared PSO library.'
@@ -166,20 +210,8 @@ if ($Processes -gt 0) {
     if ($OutDir) { $workerArgs += @('--out-dir', $OutDir) }
     if ($Adapter -ge 0) { $workerArgs += @('--adapter', $Adapter.ToString()) }
     if ($Warp) { $workerArgs += '--warp' }
-    if ($Graphics) { $workerArgs += '--graphics' }
-    if ($GprSourceDir) { $workerArgs += @('--gpr-source-dir', $GprSourceDir) }
     if ($KnownCompute) { $workerArgs += '--known-compute' }
     if ($StaticOnly) { $workerArgs += '--static-only' }
-    if ($NativeHost) {
-        $workerArgs += @('--host-jobs', ([Math]::Min(16, $Jobs)).ToString())
-    }
-    if ($NativeHost) {
-        $hostExe = Join-Path $d3dRoot 'bin/boxpcxs-host.exe'
-        if (-not (Test-Path -LiteralPath $hostExe -PathType Leaf)) {
-            throw 'Build and deploy the BoxPCXS host before using -NativeHost.'
-        }
-        $workerArgs += @('--host-exe', $hostExe)
-    }
     if ($StartIndex -gt 0) { $workerArgs += @('--start-index', $StartIndex.ToString()) }
     if ($Limit -gt 0) { $workerArgs += @('--limit', $Limit.ToString()) }
     if ($MaxRecordBytes -gt 0) { $workerArgs += @('--max-record-bytes', $MaxRecordBytes.ToString()) }

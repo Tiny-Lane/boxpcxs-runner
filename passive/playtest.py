@@ -16,9 +16,16 @@ import shlex
 import shutil
 import statistics
 import subprocess
+import tempfile
 import sys
 import time
 from typing import Any, Dict, List, Optional, Tuple
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from collectors.telemetry_fields import parse_telemetry_text
+from collectors.timeline import PROCESS_MEMORY_TIMELINE, TELEMETRY_TIMELINE
 
 try:
     from PIL import Image
@@ -27,7 +34,6 @@ except ImportError:  # pragma: no cover
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-PROCESS_MEMORY_TIMELINE = "process_memory_timeline.jsonl"
 
 
 # ---------------------------------------------------------------------------
@@ -142,8 +148,8 @@ def _open_memory_sample_handle(pid: int) -> Optional[int]:
     return _kernel32.OpenProcess(process_query_limited_information | synchronize, False, pid)
 
 
-def _sample_process_memory(handle: int) -> Optional[Dict[str, float]]:
-    """Read the private commit and resident working set in MiB."""
+def _sample_process_memory(handle: int) -> Optional[Dict[str, int]]:
+    """Read Win32 process memory counters in bytes."""
     wait_timeout = 0x102  # A running process has an unsignaled handle.
     if _kernel32.WaitForSingleObject(handle, 0) != wait_timeout:
         return None
@@ -154,11 +160,10 @@ def _sample_process_memory(handle: int) -> Optional[Dict[str, float]]:
         return None
     if counters.PrivateUsage == 0:
         return None  # The game may have exited while the query was in flight.
-    mib = 1024 * 1024
     return {
-        "private_commit_mb": round(counters.PrivateUsage / mib, 3),
-        "working_set_mb": round(counters.WorkingSetSize / mib, 3),
-        "lifetime_peak_working_set_mb": round(counters.PeakWorkingSetSize / mib, 3),
+        "private_bytes": counters.PrivateUsage,
+        "working_set_bytes": counters.WorkingSetSize,
+        "lifetime_peak_working_set_bytes": counters.PeakWorkingSetSize,
     }
 
 
@@ -239,23 +244,20 @@ def capture_window_png(hwnd: int, out_path: Path) -> Dict[str, Any]:
 
 def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(path.name + ".tmp")
-    data = text.encode("utf-8")
-    for attempt in range(5):
-        try:
-            with open(tmp_path, "wb") as f:
-                f.write(data)
-                f.flush()
-            os.replace(str(tmp_path), str(path))
-            return
-        except OSError:
-            if attempt == 4:
-                # Fallback direct overwrite if replace hit transient AV/reader lock
-                with open(path, "wb") as f:
-                    f.write(data)
-                    f.flush()
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(text.encode("utf-8"))
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
                 return
-            time.sleep(0.015)
+            except OSError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.015)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
 
 
 class LiveInputWriter:
@@ -293,7 +295,6 @@ if __package__:
         _read_text_if_exists,
         analyze_verify_dir,
         format_console_report,
-        parse_telemetry_text,
     )
 else:
     from telemetry_analysis import (
@@ -307,7 +308,6 @@ else:
         _read_text_if_exists,
         analyze_verify_dir,
         format_console_report,
-        parse_telemetry_text,
     )
 # ---------------------------------------------------------------------------
 # Scenario loader & real-time phase input scheduler
@@ -621,7 +621,7 @@ def run_live_playtest(args: argparse.Namespace) -> int:
     out_dir = Path(args.out_dir).resolve() if args.out_dir else (SCRIPT_DIR / "build" / f"verify_{tag}")
     live_input_path = out_dir / "live_input.txt"
     telemetry_path = out_dir / "telemetry.txt"
-    timeline_path = out_dir / "telemetry_timeline.jsonl"
+    timeline_path = out_dir / TELEMETRY_TIMELINE
     input_timeline_path = out_dir / "input_timeline.json"
     capture_index_path = out_dir / "capture_index.json"
     launcher_log_path = out_dir / "launcher_stdout.txt"
@@ -648,6 +648,9 @@ def run_live_playtest(args: argparse.Namespace) -> int:
     writer.send_clear()
 
     env = os.environ.copy()
+    # Keep the GameInput dispatcher available while exposing only scripted input.
+    env["PC_COMPAT_GAMEINPUT_DISABLE"] = "0"
+    env["PC_COMPAT_GAMEINPUT_VIRTUAL_ONLY"] = "1"
     env.update(extra_env)
     if args.menu_prewarm:
         env["PC_COMPAT_D3D12_MENU_PREWARM"] = args.menu_prewarm
@@ -735,9 +738,10 @@ def run_live_playtest(args: argparse.Namespace) -> int:
                             if telemetry_is_fresh:
                                 memory_pid = tel_pid
                         rec = {
-                            "wall_elapsed_s": round(elapsed_wall, 3),
+                            "elapsed_ms": round(elapsed_wall * 1000, 3),
                             "phase": phase,
-                            "telemetry": last_tel_parsed,
+                            "source": telemetry_path.name,
+                            "text": tel_raw,
                         }
                         tl_fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
                         tl_fh.flush()
@@ -806,7 +810,7 @@ def run_live_playtest(args: argparse.Namespace) -> int:
                             if memory_sample is not None:
                                 memory_record = {
                                     "pid": memory_pid,
-                                    "wall_elapsed_s": round(elapsed_wall, 3),
+                                    "elapsed_ms": round(elapsed_wall * 1000, 3),
                                     "phase": phase,
                                     **memory_sample,
                                 }

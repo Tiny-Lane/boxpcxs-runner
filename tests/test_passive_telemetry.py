@@ -20,6 +20,39 @@ from passive.playtest import main as playtest_main
 
 
 class TelemetryReportTests(unittest.TestCase):
+    def test_current_and_archived_timelines_report_the_same_frames_and_memory(self):
+        previous = "[pc_compat][frame_stats_3d] frames=5 gb_draws_total=10\n"
+        latest = "[pc_compat][frame_stats_3d] frames=15 gb_draws_total=30\n"
+        reports = []
+        for current in (False, True):
+            with tempfile.TemporaryDirectory() as tmp:
+                directory = Path(tmp)
+                (directory / "telemetry.txt").write_text(latest, encoding="utf-8")
+                snapshots = []
+                for elapsed_ms, raw in ((2000, previous), (3000, latest)):
+                    if current:
+                        record = {"elapsed_ms": elapsed_ms, "source": "telemetry.txt", "text": raw}
+                    else:
+                        record = {"wall_elapsed_s": elapsed_ms / 1000, "telemetry": parse_telemetry_text(raw)}
+                    snapshots.append(json.dumps({"phase": "3d_cutscene", **record}) + "\n")
+                (directory / "telemetry_timeline.jsonl").write_text("".join(snapshots), encoding="utf-8")
+
+                if current:
+                    memory = {"elapsed_ms": 3000, "private_bytes": 8 * 1024**2,
+                              "working_set_bytes": 4 * 1024**2, "lifetime_peak_working_set_bytes": 5 * 1024**2}
+                else:
+                    memory = {"wall_elapsed_s": 3, "private_commit_mb": 8.0,
+                              "working_set_mb": 4.0, "lifetime_peak_working_set_mb": 5.0}
+                (directory / "process_memory_timeline.jsonl").write_text(
+                    json.dumps({"pid": 7, "phase": "3d_cutscene", **memory}) + "\n{", encoding="utf-8",
+                )
+                reports.append(analyze_verify_dir(directory, write_report=False))
+
+        self.assertEqual(reports[0]["segments_3d"], reports[1]["segments_3d"])
+        self.assertEqual(reports[0]["process_memory"], reports[1]["process_memory"])
+        self.assertEqual(reports[1]["segments_3d"]["segments"]["phase:3d_cutscene"]["frames"], 10)
+        self.assertEqual(reports[1]["process_memory"]["sampled_peak_3d"]["private_commit_mb"], 8.0)
+
     def test_device_failure_sidecars_preserve_crash_and_reclassify_timeout(self):
         marker = (
             "[pc_compat][device_removed] op=QueueDependency hr=0x887A0005 "
@@ -51,6 +84,18 @@ class TelemetryReportTests(unittest.TestCase):
             meta = analyze_verify_dir(verify_dir, write_report=False)["meta"]
             self.assertEqual(meta["exit_status"], "timeout_ok")
             self.assertIsNone(meta["gpu_device_failure"])
+
+    def test_requested_stop_is_distinct_from_unexpected_exit(self):
+        for report, status, crashed in (
+            ("PROCESS_STOP_REQUESTED\nSUMMARY Stopped (no-debugger), elapsed 12ms, exit 0\n", "stopped", False),
+            ("PROCESS_STOP_REQUESTED\nPROCESS_STOP_FORCED\nSUMMARY Stopped (no-debugger), elapsed 12ms, exit 1223\n", "stopped_forced", False),
+            ("SUMMARY exit 0x80000003\n", "crashed", True),
+            ("PROCESS_STOP_REQUESTED\nSUMMARY Stopped, elapsed 12ms, exit 5\n", "crashed", True),
+        ):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / "report.txt").write_text(report, encoding="utf-8")
+                meta = analyze_verify_dir(Path(tmp), write_report=False)["meta"]
+                self.assertEqual((meta["exit_status"], meta["crashed"]), (status, crashed))
 
     def test_analyze_only_does_not_write_into_source_directory(self):
         with tempfile.TemporaryDirectory() as tmp:

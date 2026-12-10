@@ -15,7 +15,12 @@ from typing import Any, Dict, List, Optional, Tuple
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from collectors.telemetry_fields import find_top_level_eq, split_top_level_tokens
+from collectors.telemetry_fields import (
+    TELEMETRY_SECTION,
+    parse_telemetry_fields,
+    parse_telemetry_text,
+)
+from collectors.timeline import BYTES_PER_MIB, read_memory_timeline, read_telemetry_timeline
 
 try:
     from PIL import Image
@@ -50,22 +55,8 @@ def _probe_non_solid(img: "Image.Image") -> bool:
     return detail_tiles >= 5
 
 
-PROCESS_MEMORY_TIMELINE = "process_memory_timeline.jsonl"
 # Telemetry, VRAM, report parsing & post-run analyzer
 # ---------------------------------------------------------------------------
-
-_RE_SECTION = re.compile(r"^\[pc_compat\]\[([a-zA-Z0-9_-]+)\]\s+(.*)$")
-_RE_COUNT_MS = re.compile(r"^(\d+)\(([0-9.]+)ms\)$")
-_RE_COUNT_MB = re.compile(r"^(\d+)\(([0-9.]+)MB\)$", re.IGNORECASE)
-_RE_FENCE_MS = re.compile(r"^(\d+)/(\d+)\(([0-9.]+)ms\)$")
-_RE_MS = re.compile(r"^([0-9.]+)ms$")
-_RE_MB = re.compile(r"^([0-9.]+)MB$", re.IGNORECASE)
-_RE_PAIR_MB = re.compile(r"^([0-9.]+)(?:MB)?/([0-9.]+)MB$", re.IGNORECASE)
-_RE_INT = re.compile(r"^-?\d+$")
-_RE_FLOAT = re.compile(r"^-?\d+\.\d+$")
-_RE_GROUP_TOKEN = re.compile(r"^([A-Za-z0-9_]+)\((.*)\)$")
-_RE_SCALAR_PAREN_VAL = re.compile(r"^(-?\d+(?:\.\d+)?)\((.*)\)$")
-_RE_SCALAR_BRACKET_VAL = re.compile(r"^(-?\d+(?:\.\d+)?)\[(.*)\]$")
 
 _EXEC_LISTS_SUBPHASE_SPECS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     ("execPrep", ("execPrep", "prep", "exec_prep")),
@@ -146,124 +137,6 @@ _VRAM_MB_FIELDS = (
     "internalL1MB",
     "stagingMB",
 )
-
-
-def _parse_kv_value(out: Dict[str, Any], k: str, v: str) -> None:
-    v = v.rstrip(",;")
-    m_fence = _RE_FENCE_MS.match(v)
-    if m_fence:
-        out[k] = {
-            "count": int(m_fence.group(1)),
-            "null_event_count": int(m_fence.group(2)),
-            "ms": float(m_fence.group(3)),
-        }
-        return
-    m_cm = _RE_COUNT_MS.match(v)
-    if m_cm:
-        out[k] = {"count": int(m_cm.group(1)), "ms": float(m_cm.group(2))}
-        return
-    m_cmb = _RE_COUNT_MB.match(v)
-    if m_cmb:
-        out[k] = {"count": int(m_cmb.group(1)), "mb": float(m_cmb.group(2))}
-        return
-    m_ms = _RE_MS.match(v)
-    if m_ms:
-        out[k + "_ms"] = float(m_ms.group(1))
-        return
-    m_pair_mb = _RE_PAIR_MB.match(v)
-    if m_pair_mb:
-        out[k + "_usage_mb"] = float(m_pair_mb.group(1))
-        out[k + "_budget_mb"] = float(m_pair_mb.group(2))
-        return
-    m_mb = _RE_MB.match(v)
-    if m_mb:
-        out[k + "_mb"] = float(m_mb.group(1))
-        return
-    if _RE_INT.match(v):
-        out[k] = int(v)
-    elif _RE_FLOAT.match(v):
-        out[k] = float(v)
-    else:
-        out[k] = v
-
-
-def _parse_flat_kv_tokens(rest: str) -> Dict[str, Any]:
-    out: Dict[str, Any] = {}
-    for tok in rest.strip().split():
-        if "=" not in tok:
-            continue
-        k, v = tok.split("=", 1)
-        _parse_kv_value(out, k, v)
-    return out
-
-
-def _parse_kv_tokens(rest: str) -> Dict[str, Any]:
-    """Parse flat k=v tokens plus nested (...) and [...] sub-groups."""
-    out: Dict[str, Any] = {}
-    for tok in split_top_level_tokens(rest):
-        eq_idx = find_top_level_eq(tok)
-        if eq_idx < 0:
-            m_grp = _RE_GROUP_TOKEN.match(tok)
-            if m_grp and "=" in m_grp.group(2):
-                out[m_grp.group(1)] = _parse_kv_tokens(m_grp.group(2))
-            continue
-        k = tok[:eq_idx]
-        v = tok[eq_idx + 1 :].rstrip(",;")
-        m_sp = _RE_SCALAR_PAREN_VAL.match(v)
-        if m_sp and "=" in m_sp.group(2):
-            raw_num, inner = m_sp.group(1), m_sp.group(2)
-            out[k] = int(raw_num) if _RE_INT.match(raw_num) else float(raw_num)
-            out[f"{k}_detail"] = _parse_kv_tokens(inner)
-            continue
-        m_sb = _RE_SCALAR_BRACKET_VAL.match(v)
-        if m_sb and "=" in m_sb.group(2):
-            raw_num, inner = m_sb.group(1), m_sb.group(2)
-            out[k] = int(raw_num) if _RE_INT.match(raw_num) else float(raw_num)
-            out[f"{k}_detail"] = _parse_kv_tokens(inner)
-            continue
-        _parse_kv_value(out, k, v)
-    return out
-
-
-def parse_telemetry_text(text: str) -> Dict[str, Any]:
-    """Parse in-process telemetry.txt content into structured sections."""
-    sections: Dict[str, Any] = {}
-    vram_samples: List[Dict[str, Any]] = []
-    descriptor_pool_heaps: List[Dict[str, Any]] = []
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        m = _RE_SECTION.match(line)
-        if not m:
-            # Legacy boxpcxs builds emitted uma_buffer_refresh without a [pc_compat] tag.
-            if line.startswith("calls=") and "tbl(" in line:
-                sections["uma_buffer_refresh"] = _parse_kv_tokens(line)
-            continue
-        sec_name, rest = m.group(1), m.group(2)
-        parsed = _parse_kv_tokens(rest)
-        if sec_name in ("vram", "vram_stats"):
-            vram_samples.append(parsed)
-        elif sec_name == "vram_snapshot":
-            if "vram_snapshot" in sections and not vram_samples:
-                vram_samples.append(sections["vram_snapshot"])
-            if vram_samples:
-                vram_samples.append(parsed)
-            sections["vram_snapshot"] = parsed
-        elif sec_name == "descriptor_pool_telemetry":
-            descriptor_pool_heaps.append(parsed)
-            prev = sections.get("descriptor_pool_telemetry")
-            prev_cap = int(prev.get("capacity", -1)) if isinstance(prev, dict) else -1
-            cur_cap = int(parsed.get("capacity", 0)) if isinstance(parsed.get("capacity"), int) else 0
-            if prev is None or cur_cap >= prev_cap:
-                sections["descriptor_pool_telemetry"] = parsed
-        else:
-            sections[sec_name] = parsed
-    if vram_samples:
-        sections["vram_samples"] = vram_samples
-    if descriptor_pool_heaps:
-        sections["descriptor_pool_heaps"] = descriptor_pool_heaps
-    return sections
 
 
 def _first_numeric(kv: Dict[str, Any], keys: Tuple[str, ...]) -> Optional[float]:
@@ -380,12 +253,12 @@ def _extract_vram_samples_from_texts(texts: List[str]) -> List[Dict[str, Any]]:
             if "[pc_compat][vram" not in raw_line:
                 continue
             idx = raw_line.find("[pc_compat][vram")
-            m = _RE_SECTION.match(raw_line[idx:].strip())
+            m = TELEMETRY_SECTION.match(raw_line[idx:].strip())
             if not m:
                 continue
             if m.group(1) not in ("vram", "vram_stats", "vram_snapshot"):
                 continue
-            norm = _normalize_vram_kv(_parse_kv_tokens(m.group(2)))
+            norm = _normalize_vram_kv(parse_telemetry_fields(m.group(2)))
             if norm is not None:
                 samples.append(norm)
     return samples
@@ -547,6 +420,8 @@ def parse_report_text(text: str) -> Dict[str, Any]:
         "debugger_mode": None,
         "elapsed_ms": None,
         "timed_out": False,
+        "stop_requested": False,
+        "stop_forced": False,
         "exit_code": None,
         "summary_line": None,
         "window_line": None,
@@ -584,6 +459,10 @@ def parse_report_text(text: str) -> Dict[str, Any]:
 
         if line == "[TIMEOUT]":
             info["timed_out"] = True
+        elif line == "PROCESS_STOP_REQUESTED":
+            info["stop_requested"] = True
+        elif line == "PROCESS_STOP_FORCED":
+            info["stop_forced"] = True
         elif line.startswith("PROCESS_STARTED "):
             m = re.search(r"pid=(\d+)", line)
             if m:
@@ -593,14 +472,14 @@ def parse_report_text(text: str) -> Dict[str, Any]:
         elif line.startswith("WINDOW "):
             info["window_line"] = line
         elif line.startswith("debugger_mode="):
-            kv = _parse_kv_tokens(line)
+            kv = parse_telemetry_fields(line)
             if "debugger_mode" in kv:
                 info["debugger_mode"] = kv["debugger_mode"]
             if "elapsed_ms" in kv:
                 info["elapsed_ms"] = kv["elapsed_ms"]
         elif line.startswith("SUMMARY "):
             info["summary_line"] = line[len("SUMMARY "):].strip()
-            m_exit = re.search(r"exit\s+(-?\d+|0x[0-9a-fA-F]+)", line)
+            m_exit = re.search(r"exit\s+(0x[0-9a-fA-F]+|-?\d+)\b", line)
             if m_exit:
                 raw_code = m_exit.group(1)
                 info["exit_code"] = int(raw_code, 16) if raw_code.lower().startswith("0x") else int(raw_code)
@@ -623,9 +502,16 @@ def parse_report_text(text: str) -> Dict[str, Any]:
         and exit_code == 1460
         and ("timed out (no-debugger)" in summary_lower or "timed out" in summary_lower)
     )
+    # ERROR_CANCELLED belongs to the explicit stop protocol. The process may
+    # have exited via WM_CLOSE or the owned-child termination fallback.
+    is_requested_stop = (
+        info["stop_requested"] and summary_lower.startswith("stopped") and exit_code in (0, 1223)
+    )
     if info["crash_reasons"]:
         info["crashed"] = True
         info["exit_status"] = "crashed"
+    elif is_requested_stop:
+        info["exit_status"] = "stopped_forced" if info["stop_forced"] else "stopped"
     elif exit_code is not None and exit_code != 0 and not is_timeout_exit:
         info["crashed"] = True
         info["crash_reasons"].append(f"non-zero exit code: {exit_code}")
@@ -925,7 +811,7 @@ def _parse_fsr_kv_tokens(rest: str) -> Dict[str, Any]:
     if m_dll:
         dll_val = m_dll.group(1).strip()
         rest = rest[: m_dll.start()].strip()
-    kv = _parse_kv_tokens(rest)
+    kv = parse_telemetry_fields(rest)
     if dll_val is not None:
         kv["dll"] = dll_val
     return kv
@@ -966,7 +852,7 @@ def _extract_fsr_xbox_stats(
                     staged_files.append(parts[1])
             idx = line.find("[pc_compat][")
             if idx >= 0:
-                m = _RE_SECTION.match(line[idx:])
+                m = TELEMETRY_SECTION.match(line[idx:])
                 if m and "fsr" in m.group(1).lower():
                     kv = _parse_fsr_kv_tokens(m.group(2))
                     if kv:
@@ -1457,19 +1343,21 @@ def _read_text_if_exists(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="replace")
 
 
-def summarize_process_memory(path: Path) -> Dict[str, Any]:
+def summarize_process_memory(directory: Path) -> Dict[str, Any]:
     """Summarize live Win32 samples captured during this playtest."""
     samples: List[Dict[str, Any]] = []
-    fields = ("private_commit_mb", "working_set_mb", "lifetime_peak_working_set_mb")
-    for line in _read_text_if_exists(path).splitlines():
-        try:
-            sample = json.loads(line)
-        except json.JSONDecodeError:
+    for sample in read_memory_timeline(directory):
+        if any(not isinstance(sample.get(key), int) for key in ("private_bytes", "working_set_bytes")):
             continue
-        if isinstance(sample, dict) and all(
-            type(sample.get(key)) in (int, float) for key in fields
-        ):
-            samples.append(sample)
+        peak = sample.get("lifetime_peak_working_set_bytes")
+        samples.append({
+            "pid": sample.get("pid"),
+            "phase": sample.get("phase"),
+            "wall_elapsed_s": round(sample.get("elapsed_ms", 0) / 1000, 3),
+            "private_commit_mb": round(sample["private_bytes"] / BYTES_PER_MIB, 3),
+            "working_set_mb": round(sample["working_set_bytes"] / BYTES_PER_MIB, 3),
+            "lifetime_peak_working_set_mb": round(peak / BYTES_PER_MIB, 3) if isinstance(peak, int) else None,
+        })
 
     samples_3d = [
         sample for sample in samples if str(sample.get("phase", "")).startswith("3d_")
@@ -1488,7 +1376,8 @@ def summarize_process_memory(path: Path) -> Dict[str, Any]:
         "samples_found": len(samples),
         "sampled_peak": _sampled_peak(samples),
         "lifetime_peak_working_set_mb": max(
-            (sample["lifetime_peak_working_set_mb"] for sample in samples), default=None
+            (sample["lifetime_peak_working_set_mb"] for sample in samples
+             if sample["lifetime_peak_working_set_mb"] is not None), default=None
         ),
         "sampled_peak_3d": _sampled_peak(samples_3d),
         "samples_3d": samples_3d,
@@ -1508,7 +1397,6 @@ def analyze_verify_dir(
     report_txt_path = verify_dir / "report.txt"
     runtime_txt_path = verify_dir / "runtime.txt"
     launcher_log_path = verify_dir / "launcher_stdout.txt"
-    timeline_path = verify_dir / "telemetry_timeline.jsonl"
     capture_idx_path = verify_dir / "capture_index.json"
     input_tl_path = verify_dir / "input_timeline.json"
 
@@ -1572,15 +1460,20 @@ def analyze_verify_dir(
 
     # Load timeline JSONL if available
     timeline_records: List[Dict[str, Any]] = []
-    if timeline_path.is_file():
-        for line in _read_text_if_exists(timeline_path).splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                timeline_records.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
+    for record in read_telemetry_timeline(verify_dir):
+        if record.get("source", telemetry_path.name) != telemetry_path.name:
+            continue  # Auxiliary producers have independent cumulative counters.
+        elapsed_ms = record.get("elapsed_ms")
+        if type(elapsed_ms) not in (int, float):
+            continue
+        raw = record.get("text")
+        parsed = parse_telemetry_text(raw) if isinstance(raw, str) else record.get("telemetry")
+        if isinstance(parsed, dict):
+            timeline_records.append({
+                "wall_elapsed_s": elapsed_ms / 1000,
+                "phase": record.get("phase", "unknown"),
+                "telemetry": parsed,
+            })
 
     segments_3d = compute_segments_from_timeline(timeline_records, split_sec=split_sec)
     if segments_3d["mode"] == "cumulative_only" and frames_3d > 0:
@@ -1724,7 +1617,7 @@ def analyze_verify_dir(
         "fsr_xbox_stats": fsr_xbox_stats,
         "vram_peak": vram_peak,
         "vram_metrics": vram_metrics,
-        "process_memory": summarize_process_memory(verify_dir / PROCESS_MEMORY_TIMELINE),
+        "process_memory": summarize_process_memory(verify_dir),
         "captures": captures_summary,
         "inputs": inputs_summary,
     }

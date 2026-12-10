@@ -60,8 +60,9 @@ function Invoke-RecordedProcess {
     New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
     $stdoutPath = Join-Path $OutputDirectory "$Name.stdout.txt"
     $stderrPath = Join-Path $OutputDirectory "$Name.stderr.txt"
-    $samplesPath = Join-Path $OutputDirectory 'process-memory.jsonl'
-    $timelinePath = Join-Path $OutputDirectory 'telemetry-timeline.jsonl'
+    # Active and Passive use the same elapsed_ms + bytes / source + text JSONL records.
+    $samplesPath = Join-Path $OutputDirectory 'process_memory_timeline.jsonl'
+    $timelinePath = Join-Path $OutputDirectory 'telemetry_timeline.jsonl'
 
     $startParams = @{
         FilePath               = $FilePath

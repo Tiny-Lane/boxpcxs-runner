@@ -11,7 +11,7 @@ from typing import Any
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from collectors.telemetry_fields import find_top_level_eq, split_top_level_tokens
+from collectors.telemetry_fields import parse_report_scalar
 
 KV = re.compile(r"([A-Za-z_][\w]*)=([^\s]+)")
 
@@ -20,73 +20,8 @@ def read_text(path: Path) -> str:
     return path.read_text(encoding="utf-8-sig", errors="replace") if path.is_file() else ""
 
 
-def parse_scalar(raw: str) -> Any:
-    if re.fullmatch(r"-?(?:0|[1-9]\d*)", raw):
-        return int(raw)
-    if re.fullmatch(r"-?\d+\.\d+(?:ms)?", raw):
-        return float(raw.removesuffix("ms"))
-    return raw
-
-
 def parse_kv_fields(line: str) -> dict[str, Any]:
-    return {k: parse_scalar(v) for k, v in KV.findall(line)}
-
-
-def _strip_unmatched_closers(value: str) -> str:
-    cleaned = value
-    while cleaned.endswith(")") and cleaned.count(")") > cleaned.count("("):
-        cleaned = cleaned[:-1]
-    while cleaned.endswith("]") and cleaned.count("]") > cleaned.count("["):
-        cleaned = cleaned[:-1]
-    return cleaned
-
-
-def _parse_telemetry_group(body: str, prefix: str, out: dict[str, Any]) -> None:
-    for tok in split_top_level_tokens(body):
-        eq_idx = find_top_level_eq(tok)
-        if eq_idx < 0:
-            m_grp = re.fullmatch(r"([A-Za-z_]\w*)\((.*)\)", tok)
-            if m_grp and "=" in m_grp.group(2):
-                _parse_telemetry_group(m_grp.group(2), f"{prefix}{m_grp.group(1)}.", out)
-            continue
-        key = tok[:eq_idx]
-        val = _strip_unmatched_closers(tok[eq_idx + 1 :].rstrip(",;"))
-        m_sp = re.fullmatch(r"(-?\d+(?:\.\d+)?)\((.*)\)", val)
-        if m_sp and "=" in m_sp.group(2):
-            out[f"{prefix}{key}"] = parse_scalar(m_sp.group(1))
-            _parse_telemetry_group(m_sp.group(2), f"{prefix}{key}.", out)
-            continue
-        m_sb = re.fullmatch(r"(-?\d+(?:\.\d+)?)\[(.*)\]", val)
-        if m_sb and "=" in m_sb.group(2):
-            out[f"{prefix}{key}"] = parse_scalar(m_sb.group(1))
-            _parse_telemetry_group(m_sb.group(2), f"{prefix}{key}.", out)
-            continue
-        out[f"{prefix}{key}"] = parse_scalar(val)
-
-
-def parse_telemetry_fields(body: str) -> dict[str, Any]:
-    # Preserve nested named telemetry groups such as opt(pieceDiff=...(MB)) and csSkip(ud=0[...]).
-    result: dict[str, Any] = {}
-    _parse_telemetry_group(body, "", result)
-    result["_raw"] = body
-    return result
-
-
-def parse_telemetry_text(raw: str) -> dict[str, Any]:
-    sections: dict[str, Any] = {}
-    for line in raw.splitlines():
-        m = re.match(r"\[pc_compat\]\[([^\]]+)\]\s*(.*)", line)
-        if m:
-            key, body = m.groups()
-            parsed = parse_telemetry_fields(body)
-            if key in sections:
-                prev = sections[key]
-                sections[key] = (prev if isinstance(prev, list) else [prev]) + [parsed]
-            else:
-                sections[key] = parsed
-        elif line.startswith("calls="):
-            sections["uma_buffer_refresh"] = parse_telemetry_fields(line)
-    return sections
+    return {k: parse_report_scalar(v) for k, v in KV.findall(line)}
 
 
 def validate_structured_result(

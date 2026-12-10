@@ -14,7 +14,7 @@
 #include <string>
 #include <vector>
 #include "runtime_telemetry_summary.h"
-#include "page_audit_ring.h"
+#include "common/page_audit_ring.h"
 
 using Address = std::uintptr_t;
 struct Module { std::wstring path; DWORD size; };
@@ -631,18 +631,8 @@ void exception(std::wostream& log, HANDLE process, DWORD tid,
         if (ctx.R15 >= 0x10000ull) logMemoryRegion(log, process, L"R15", ctx.R15);
         logHexQwords(log, process, modules, L"RCX[0..0x78]", ctx.Rcx, 16);
         logHexQwords(log, process, modules, L"RAX[0..0x78]", ctx.Rax, 16);
-        logHexQwords(log, process, modules, L"RAX+0x150[0..0x78]", ctx.Rax >= 0x10000ull ? ctx.Rax + 0x150ull : 0ull, 16);
         logHexQwords(log, process, modules, L"RDI[0..0x38]", ctx.Rdi, 8);
         logHexQwords(log, process, modules, L"R15[0..0x38]", ctx.R15, 8);
-        if (ctx.Rax >= 0x10000ull) {
-            Address modelInfo = 0;
-            if (read(process, ctx.Rax + 0x48ull, modelInfo) && modelInfo >= 0x10000ull) {
-                logHexQwords(log, process, modules, L"Entity.ModelInfo[0..0x38]", modelInfo, 8);
-                std::uint32_t archetypeId = 0;
-                if (read(process, modelInfo + 0x9Cull, archetypeId))
-                    log << L"FAULT_DUMP Entity.ModelInfo+0x9C=0x" << std::hex << archetypeId << L'\n';
-            }
-        }
     }
     std::vector<Address> extraAuditAddrs;
     if (fatalAccessFault) {
@@ -824,94 +814,6 @@ BOOL CALLBACK window(HWND handle, LPARAM param) {
     return TRUE;
 }
 
-// ---------------------------------------------------------------------------
-// Optional key injection.
-//
-// The title parks on a "press <button> to continue" prompt (the account picker)
-// and the diagnostic runner otherwise only watches the window, so a headless
-// run never advances past it. Posting the key straight to the game window lets
-// a run step through the prompt and expose whatever it does next.
-//
-//   launch_diag [--no-debugger] <exe> <dll_dir> <workdir> <timeout_ms> <log> [key_spec]
-//
-// key_spec is "delay:key[:hold][,delay:key[:hold]...]" in milliseconds, so
-// "8000:Y" taps Y once eight seconds in. Repeated entries are allowed.
-// ---------------------------------------------------------------------------
-
-struct KeyStroke { DWORD at; WORD vk; DWORD hold; };
-
-std::vector<KeyStroke> parseKeys(const wchar_t* spec) {
-    std::vector<KeyStroke> strokes;
-    if (!spec || !*spec) return strokes;
-    std::wstring text(spec);
-    size_t pos = 0;
-    while (pos < text.size()) {
-        const size_t comma = text.find(L',', pos);
-        const std::wstring token = text.substr(pos, comma == std::wstring::npos ? std::wstring::npos : comma - pos);
-        pos = comma == std::wstring::npos ? text.size() : comma + 1;
-        if (token.empty()) continue;
-        KeyStroke stroke{};
-        stroke.hold = 60;
-        const size_t first = token.find(L':');
-        if (first == std::wstring::npos) continue;
-        stroke.at = static_cast<DWORD>(_wtoi(token.substr(0, first).c_str()));
-        const size_t second = token.find(L':', first + 1);
-        std::wstring keyName = token.substr(first + 1, second == std::wstring::npos ? std::wstring::npos : second - first - 1);
-        if (second != std::wstring::npos) stroke.hold = static_cast<DWORD>(_wtoi(token.c_str() + second + 1));
-        if (keyName.size() == 1 && keyName[0] >= L'a' && keyName[0] <= L'z') keyName[0] -= 32;
-        WORD vk = 0;
-        if (keyName.size() == 1 && ((keyName[0] >= L'A' && keyName[0] <= L'Z') || (keyName[0] >= L'0' && keyName[0] <= L'9')))
-            vk = static_cast<WORD>(keyName[0]);
-        else if (keyName.size() > 1) {
-            vk = 0; // fall through for named keys below
-        }
-        if (!vk) {
-            if (keyName == L"SPACE") vk = VK_SPACE;
-            else if (keyName == L"ENTER") vk = VK_RETURN;
-            else if (keyName == L"ESC") vk = VK_ESCAPE;
-            else if (keyName == L"UP") vk = VK_UP;
-            else if (keyName == L"DOWN") vk = VK_DOWN;
-            else if (keyName == L"LEFT") vk = VK_LEFT;
-            else if (keyName == L"RIGHT") vk = VK_RIGHT;
-            else if (keyName == L"TAB") vk = VK_TAB;
-        }
-        if (vk) { stroke.vk = vk; strokes.push_back(stroke); }
-    }
-    std::sort(strokes.begin(), strokes.end(), [](const KeyStroke& a, const KeyStroke& b) { return a.at < b.at; });
-    return strokes;
-}
-
-struct KeyPump {
-    DWORD pid{};
-    std::vector<KeyStroke> strokes;
-    size_t next{};
-    HWND target{};
-
-    bool Due(ULONGLONG elapsed) { return next < strokes.size() && elapsed >= strokes[next].at; }
-
-    HWND Find() {
-        struct Finder { DWORD pid; HWND found{}; } finder{pid};
-        EnumWindows([](HWND h, LPARAM p) -> BOOL {
-            auto& f = *reinterpret_cast<Finder*>(p);
-            DWORD pid{};
-            GetWindowThreadProcessId(h, &pid);
-            if (pid == f.pid && IsWindowVisible(h)) { f.found = h; return FALSE; }
-            return TRUE;
-        }, reinterpret_cast<LPARAM>(&finder));
-        return finder.found;
-    }
-};
-
-void SendStroke(HWND hwnd, WORD vk, DWORD hold, std::wostream& log) {
-    if (!hwnd) { log << L"KEY_INJECT no window, skipped vk=0x" << std::hex << vk << std::dec << L'\n'; return; }
-    const LPARAM scan = static_cast<LPARAM>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC)) << 16;
-    PostMessageW(hwnd, WM_KEYDOWN, vk, scan | 1);
-    Sleep(hold);
-    PostMessageW(hwnd, WM_KEYUP, vk, scan | 1 | 0xC0000000u);
-    log << L"KEY_INJECT vk=0x" << std::hex << vk << std::dec << L" hwnd=0x" << std::hex
-        << reinterpret_cast<Address>(hwnd) << std::dec << L'\n';
-}
-
 std::wstring readEnvVarW(const wchar_t* name) {
     if (!name || !*name) return {};
     const DWORD needed = GetEnvironmentVariableW(name, nullptr, 0);
@@ -954,6 +856,7 @@ void appendInProcessTelemetrySummary(std::wostream& log, const std::wstring& tel
     std::wstring text = decode(raw.data(), static_cast<int>(raw.size()), CP_UTF8);
     log << L"TELEMETRY_SUMMARY file=\"" << telemetryPath << L"\" status=ok bytes="
         << std::dec << bytesRead << L" truncated=" << (fileSize.QuadPart > kMaxBytes ? L"yes" : L"no") << L'\n';
+    runtime_telemetry::WriteFileGraphicsSummary(log, text);
     log << L"[IN_PROCESS_TELEMETRY_BEGIN]\n";
     log << text;
     if (!text.empty() && text.back() != L'\n') {
@@ -962,11 +865,85 @@ void appendInProcessTelemetrySummary(std::wostream& log, const std::wstring& tel
     log << L"[IN_PROCESS_TELEMETRY_END]\n";
 }
 
+struct SessionStop {
+    HANDLE event{};
+    ULONGLONG deadline{};
+
+    ~SessionStop() { if (event) CloseHandle(event); }
+
+    bool Pending() const {
+        return event && WaitForSingleObject(event, 0) == WAIT_OBJECT_0;
+    }
+
+    // Leave the debugger's event pump running while the title handles WM_CLOSE.
+    // The existing process handle remains the authority for waiting/termination.
+    bool GraceExpired(DWORD processId, std::wostream& log) {
+        if (!deadline) {
+            if (!Pending()) return false;
+            deadline = GetTickCount64() + 3000;
+            log << L"PROCESS_STOP_REQUESTED\n";
+            EnumWindows([](HWND hwnd, LPARAM owner) -> BOOL {
+                DWORD pid{};
+                GetWindowThreadProcessId(hwnd, &pid);
+                if (pid == static_cast<DWORD>(owner) && IsWindowVisible(hwnd)) {
+                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
+                return TRUE;
+            }, static_cast<LPARAM>(processId));
+        }
+        return GetTickCount64() >= deadline;
+    }
+};
+
+bool WaitForDebuggeeExit(const PROCESS_INFORMATION& process, bool exitAcknowledged, std::wostream& log) {
+    // TerminateProcess returns before kernel and driver teardown. The exit debug
+    // event must be continued, and the process handle must signal before the
+    // caller can restore the staged executable and DLLs.
+    constexpr DWORD kExitWaitMs = 30000;
+    const ULONGLONG started = GetTickCount64();
+    while (true) {
+        const ULONGLONG elapsed = GetTickCount64() - started;
+        const DWORD remaining = elapsed < kExitWaitMs ? static_cast<DWORD>(kExitWaitMs - elapsed) : 0;
+        const DWORD wait = WaitForSingleObject(process.hProcess, exitAcknowledged ? remaining : 0);
+        if (wait == WAIT_OBJECT_0) return true;
+        if (wait == WAIT_FAILED) {
+            log << L"DEBUG_EXIT_WAIT_FAILED error=" << std::dec << GetLastError() << L'\n';
+            return false;
+        }
+        if (!remaining || exitAcknowledged) {
+            log << L"DEBUG_EXIT_WAIT_TIMEOUT elapsed_ms=" << std::dec << GetTickCount64() - started << L'\n';
+            return false;
+        }
+
+        DEBUG_EVENT event{};
+        if (!WaitForDebugEvent(&event, (std::min)(100u, static_cast<unsigned>(remaining)))) {
+            const DWORD error = GetLastError();
+            if (error == ERROR_SEM_TIMEOUT) continue;
+            log << L"DEBUG_EXIT_EVENT_WAIT_FAILED error=" << std::dec << error << L'\n';
+            return false;
+        }
+        if (event.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT && event.u.LoadDll.hFile)
+            CloseHandle(event.u.LoadDll.hFile);
+        if (event.dwDebugEventCode == CREATE_PROCESS_DEBUG_EVENT && event.u.CreateProcessInfo.hFile)
+            CloseHandle(event.u.CreateProcessInfo.hFile);
+        if (event.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT) {
+            log << L"EXIT_PROCESS_DEBUG_EVENT code=0x" << std::hex << event.u.ExitProcess.dwExitCode
+                << std::dec << L" (" << event.u.ExitProcess.dwExitCode << L")\n";
+        }
+        if (!ContinueDebugEvent(event.dwProcessId, event.dwThreadId, DBG_CONTINUE)) {
+            log << L"DEBUG_EXIT_EVENT_CONTINUE_FAILED error=" << std::dec << GetLastError() << L'\n';
+            return false;
+        }
+        exitAcknowledged = event.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT && event.dwProcessId == process.dwProcessId;
+    }
+}
+
 int wmain(int argc, wchar_t** argv) {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     bool noDebugger = false;
     const wchar_t* hostedOriginal = nullptr;
     const wchar_t* hostedPrepared = nullptr;
+    const wchar_t* stopEventName = nullptr;
     std::vector<const wchar_t*> positional;
     positional.reserve(static_cast<size_t>(argc));
     for (int i = 1; i < argc; ++i) {
@@ -976,12 +953,15 @@ int wmain(int argc, wchar_t** argv) {
             if (hostedOriginal || i + 2 >= argc) return 2;
             hostedOriginal = argv[++i];
             hostedPrepared = argv[++i];
+        } else if (wcscmp(argv[i], L"--stop-event") == 0) {
+            if (stopEventName || i + 1 >= argc) return 2;
+            stopEventName = argv[++i];
         } else {
             positional.push_back(argv[i]);
         }
     }
-    if (positional.size() != 5u && positional.size() != 6u) {
-        std::wcerr << L"Usage: launch_diag [--no-debugger] [--hosted-image <original> <prepared>] <target_exe> <dll_dir> <workdir> <timeout_ms> <log_file> [keys]\n";
+    if (positional.size() != 5u) {
+        std::wcerr << L"Usage: launch_diag [--no-debugger] [--hosted-image <original> <prepared>] [--stop-event <name>] <target_exe> <dll_dir> <workdir> <timeout_ms> <log_file>\n";
         return 2;
     }
     const wchar_t* targetExe = positional[0];
@@ -989,11 +969,18 @@ int wmain(int argc, wchar_t** argv) {
     const wchar_t* workdir = positional[2];
     const wchar_t* timeoutArg = positional[3];
     const wchar_t* logFile = positional[4];
-    const wchar_t* keysSpec = positional.size() == 6u ? positional[5] : nullptr;
 
     wchar_t* end{};
     const auto timeout = wcstoull(timeoutArg, &end, 10);
     if (!*timeoutArg || *end || timeout > MAXDWORD) return 2;
+    SessionStop stop;
+    if (stopEventName) {
+        stop.event = OpenEventW(SYNCHRONIZE, FALSE, stopEventName);
+        if (!stop.event) {
+            std::wcerr << L"Cannot open session stop event, Win32 error " << GetLastError() << L'\n';
+            return 2;
+        }
+    }
     const bool clzeroDebuggerOverride = clzeroDebuggerOverrideRequested();
     const std::wstring telemetryFile = readEnvVarW(L"PC_COMPAT_TELEMETRY_FILE");
     HANDLE output = CreateFileW(logFile, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
@@ -1052,6 +1039,7 @@ int wmain(int argc, wchar_t** argv) {
             quotePath(hostedOriginal) + L" " + quotePath(hostedPrepared);
         log << L"HOSTED_TITLE " << hostedOriginal << L"\nPREPARED_IMAGE " << hostedPrepared << L'\n';
     }
+    if (stop.Pending()) return finish(L"Stopped before title launch", 130);
     if (!CreateProcessW(targetExe, command.empty() ? nullptr : command.data(), nullptr, nullptr, FALSE,
                         creationFlags,
                         env.data(), workdir, &startup, &process)) {
@@ -1067,38 +1055,21 @@ int wmain(int argc, wchar_t** argv) {
 
     if (noDebugger) {
         log << L"PROCESS_STARTED pid=" << std::dec << process.dwProcessId << L'\n';
-        bool exited = false, timedOut = false, waitError = false;
+        bool exited = false, timedOut = false, waitError = false, forceStop = false;
         const auto started = GetTickCount64();
-        KeyPump keys;
-        keys.pid = process.dwProcessId;
-        if (keysSpec) {
-            keys.strokes = parseKeys(keysSpec);
-            for (const auto& stroke : keys.strokes) {
-                log << L"KEY_PLAN at=" << std::dec << stroke.at << L" vk=0x" << std::hex << stroke.vk
-                    << std::dec << L'\n';
-            }
-        }
         wchar_t sampleEnv[16]{};
         const DWORD sampleLen = GetEnvironmentVariableW(L"PC_COMPAT_LIVE_STACK_SAMPLE", sampleEnv, 16);
         const bool sampleEnabled = sampleLen == 1u && sampleEnv[0] == L'1';
         ULONGLONG nextSample = 55000ull;
         while (!exited) {
             const ULONGLONG elapsed = GetTickCount64() - started;
-            if (sampleEnabled && elapsed >= nextSample && elapsed < timeout) {
+            if (stop.GraceExpired(process.dwProcessId, log)) { forceStop = true; break; }
+            if (sampleEnabled && !stop.deadline && elapsed >= nextSample && elapsed < timeout) {
                 sampleLiveThreads(log, process.hProcess, process.dwProcessId, elapsed);
                 nextSample = GetTickCount64() - started + 5000ull;
             }
-            if (elapsed >= timeout) { timedOut = true; break; }
-            if (keys.Due(elapsed)) {
-                if (!keys.target || !IsWindow(keys.target)) keys.target = keys.Find();
-                SendStroke(keys.target, keys.strokes[keys.next].vk, keys.strokes[keys.next].hold, log);
-                ++keys.next;
-                continue;
-            }
-            ULONGLONG waitSlice = (std::min<ULONGLONG>)(100ull, timeout - elapsed);
-            if (keys.next < keys.strokes.size() && keys.strokes[keys.next].at > elapsed) {
-                waitSlice = (std::min<ULONGLONG>)(waitSlice, keys.strokes[keys.next].at - elapsed);
-            }
+            if (!stop.deadline && elapsed >= timeout) { timedOut = true; break; }
+            const ULONGLONG waitSlice = stop.deadline ? 100ull : (std::min<ULONGLONG>)(100ull, timeout - elapsed);
             const DWORD waitRes = WaitForSingleObject(process.hProcess, static_cast<DWORD>(waitSlice));
             if (waitRes == WAIT_OBJECT_0) {
                 exited = true;
@@ -1118,7 +1089,9 @@ int wmain(int argc, wchar_t** argv) {
                 log << L"EnumWindows failed error=" << std::dec << GetLastError() << L'\n';
             log << L"visible_windows=" << std::dec << scan.count << L'\n';
         }
-        if ((timedOut || waitError) && !TerminateProcess(process.hProcess, ERROR_TIMEOUT))
+        if (forceStop) log << L"PROCESS_STOP_FORCED\n";
+        if ((timedOut || waitError || forceStop) &&
+            !TerminateProcess(process.hProcess, forceStop ? ERROR_CANCELLED : ERROR_TIMEOUT))
             log << L"TerminateProcess failed error=" << std::dec << GetLastError() << L'\n';
         const bool stopped = WaitForSingleObject(process.hProcess, 5000) == WAIT_OBJECT_0;
         DWORD exitCode{};
@@ -1129,14 +1102,14 @@ int wmain(int argc, wchar_t** argv) {
         appendInProcessTelemetrySummary(log, telemetryFile);
         log << std::dec << L"debugger_mode=no-debugger elapsed_ms=" << elapsedMs
             << L" process_stopped=" << (stopped ? L"yes" : L"no") << L'\n';
-        const auto summary = std::wstring(timedOut ? L"Timed out" : waitError ? L"Wait API failed" : L"Child exited")
+        const auto summary = std::wstring(stop.deadline ? L"Stopped" : timedOut ? L"Timed out" : waitError ? L"Wait API failed" : L"Child exited")
             + L" (no-debugger), elapsed " + std::to_wstring(elapsedMs)
             + L"ms, exit " + std::to_wstring(exitCode);
-        return finish(summary.c_str(), timedOut || waitError || !hasExitCode || exitCode != 0 ? 1 : 0);
+        return finish(summary.c_str(), !hasExitCode ? 1 : stop.deadline ? 130 : timedOut || waitError || exitCode != 0 ? 1 : 0);
     }
 
     Modules modules;
-    bool loader = false, exited = false, fatal = false, timedOut = false, debugError = false;
+    bool loader = false, exited = false, fatal = false, timedOut = false, debugError = false, forceStop = false;
     std::uint64_t clzeroCount{};
     std::uint64_t clzeroLinesCleared{};
     std::uint64_t clzeroVehForwarded{};
@@ -1144,22 +1117,9 @@ int wmain(int argc, wchar_t** argv) {
     std::vector<Address> clzeroVehLoggedSites;
     unsigned firstChance{}, loads{};
     const auto started = GetTickCount64();
-    KeyPump keys;
-    keys.pid = process.dwProcessId;
-    if (keysSpec) {
-        keys.strokes = parseKeys(keysSpec);
-        for (const auto& stroke : keys.strokes) {
-            log << L"KEY_PLAN at=" << std::dec << stroke.at << L" vk=0x" << std::hex << stroke.vk
-                << std::dec << L'\n';
-        }
-    }
     while (!exited && !fatal) {
-        if (GetTickCount64() - started >= timeout) { timedOut = true; break; }
-        if (keys.Due(GetTickCount64() - started)) {
-            if (!keys.target || !IsWindow(keys.target)) keys.target = keys.Find();
-            SendStroke(keys.target, keys.strokes[keys.next].vk, keys.strokes[keys.next].hold, log);
-            ++keys.next;
-        }
+        if (stop.GraceExpired(process.dwProcessId, log)) { forceStop = true; break; }
+        if (!stop.deadline && GetTickCount64() - started >= timeout) { timedOut = true; break; }
         DEBUG_EVENT event{};
         if (!WaitForDebugEvent(&event, 100)) {
             const DWORD code = GetLastError();
@@ -1267,6 +1227,7 @@ int wmain(int argc, wchar_t** argv) {
             log << L"TerminateProcess failed error=" << std::dec << GetLastError() << L'\n';
         if (!ContinueDebugEvent(event.dwProcessId, event.dwThreadId, status)) {
             log << L"ContinueDebugEvent failed error=" << std::dec << GetLastError() << L'\n';
+            exited = false;
             debugError = true;
             break;
         }
@@ -1279,29 +1240,11 @@ int wmain(int argc, wchar_t** argv) {
             log << L"EnumWindows failed error=" << std::dec << GetLastError() << L'\n';
         log << L"visible_windows=" << std::dec << scan.count << L'\n';
     }
-    if ((timedOut || debugError) && !TerminateProcess(process.hProcess, ERROR_TIMEOUT))
+    if (forceStop) log << L"PROCESS_STOP_FORCED\n";
+    if ((timedOut || debugError || forceStop) &&
+        !TerminateProcess(process.hProcess, forceStop ? ERROR_CANCELLED : ERROR_TIMEOUT))
         log << L"TerminateProcess failed error=" << std::dec << GetLastError() << L'\n';
-    if (!exited) {
-        // The debugger must acknowledge the exit event before the process fully exits.
-        const auto cleanup = GetTickCount64();
-        while (GetTickCount64() - cleanup < 5000) {
-            DEBUG_EVENT event{};
-            if (!WaitForDebugEvent(&event, 100)) {
-                if (WaitForSingleObject(process.hProcess, 0) == WAIT_OBJECT_0) break;
-                continue;
-            }
-            if (event.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT && event.u.LoadDll.hFile)
-                CloseHandle(event.u.LoadDll.hFile);
-            if (event.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT) {
-                log << L"EXIT_PROCESS_DEBUG_EVENT code=0x" << std::hex << event.u.ExitProcess.dwExitCode
-                    << std::dec << L" (" << event.u.ExitProcess.dwExitCode << L")\n";
-                exited = true;
-            }
-            ContinueDebugEvent(event.dwProcessId, event.dwThreadId, DBG_CONTINUE);
-            if (exited) break;
-        }
-    }
-    const bool stopped = WaitForSingleObject(process.hProcess, 5000) == WAIT_OBJECT_0;
+    const bool stopped = WaitForDebuggeeExit(process, exited, log);
     DWORD exitCode{};
     const bool hasExitCode = stopped && GetExitCodeProcess(process.hProcess, &exitCode);
     if (hasExitCode)
@@ -1316,8 +1259,9 @@ int wmain(int argc, wchar_t** argv) {
         << L" first_chance_suppressed=" << (firstChance > 32 ? firstChance - 32 : 0)
         << L" process_stopped=" << (stopped ? L"yes" : L"no") << L'\n';
     const auto summary = std::wstring(fatal ? L"Fatal second-chance exception" :
-        timedOut ? L"Timed out" : debugError ? L"Debug API failed" : L"Child exited")
+        stop.deadline ? L"Stopped" : timedOut ? L"Timed out" : debugError ? L"Debug API failed" : L"Child exited")
         + L", loader breakpoint " + (loader ? L"reached" : L"absent")
         + L", DLL loads " + std::to_wstring(loads) + L", exit " + std::to_wstring(exitCode);
-    return finish(summary.c_str(), fatal || timedOut || debugError || !hasExitCode || exitCode != 0 ? 1 : 0);
+    return finish(summary.c_str(), !hasExitCode || fatal || debugError ? 1 :
+        stop.deadline ? 130 : timedOut || exitCode != 0 ? 1 : 0);
 }
