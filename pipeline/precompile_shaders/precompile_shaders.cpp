@@ -837,7 +837,7 @@ int wmain(int argc, wchar_t** argv)
             packHasBvhEmpty ? "on" : "off",
             WideToUtf8(targetPath.wstring()).c_str(),
             loadedExistingLib ? "loaded existing" : "fresh",
-            tsc::kStablePipelineCacheVersion,
+            tsc::kPipelineCacheVersion,
             library ? library->LibraryShardCount() : 0u,
             opts.inspectOnly ? "inspect-only" : "precompile",
             opts.jobs);
