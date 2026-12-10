@@ -14,6 +14,7 @@ param(
     [Alias('EnableDebug')][switch]$EnableDebugger,
     [switch]$EnableTrace,
     [switch]$EnableD3D12Debug,
+    [switch]$PhaseProfile,
     [switch]$EnableWin32DebugHeap,
     [string]$Preset,
     [string]$DiagnosticRunner,
@@ -479,6 +480,7 @@ if ($DryRun) {
         no_debugger       = $NoDebugger.IsPresent
         no_debug_layer    = $NoDebugLayer.IsPresent
         no_trace          = $NoTrace.IsPresent
+        phase_profile_requested = $PhaseProfile.IsPresent
         win32_debug_heap  = $EnableWin32DebugHeap.IsPresent -and -not $NoDebugger
         mouse_look        = $EnableMouseLook.IsPresent
         game_input_script = $GameInputScript
@@ -791,6 +793,7 @@ try {
     }
     Set-ScopedEnv 'PC_COMPAT_TRACE' $(if ($NoTrace) { '0' } else { '1' })
     Set-ScopedEnv 'PC_COMPAT_D3D12_DEBUG' $(if ($NoDebugLayer) { '0' } else { '1' })
+    if ($PhaseProfile) { Set-ScopedEnv 'PC_COMPAT_D3D12_PHASE_PROFILE' '1' }
 
     if ($resolvedShaderPack) {
         Set-ScopedEnv 'PC_COMPAT_D3D12_TRANSLATED_SHADER_PACK' $resolvedShaderPack

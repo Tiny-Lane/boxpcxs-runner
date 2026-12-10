@@ -8,6 +8,9 @@ Unified, target-agnostic runner, diagnostic launcher, shader PSO precompiler, an
 - `mapped/launch_mapped.ps1` -- generic manifest-driven GDKX mapped-package runner (stages a read-only layout onto a temporary subst drive, applies compatibility DLLs, title hooks, shader pack / INI configuration, optional `-NativeHost`, `-Playable` profile, named presets, and `-DryRun`).
 
 For manual performance runs, use `run.ps1 -Action play -TimeoutSeconds 0 -NoDebugger -NoDebugLayer -NoTrace -TelemetryPath <file>` with the title manifest. An explicit zero lets the process run until it exits. Omitting the timeout uses the configured default. The mapped runner waits for process exit before cleaning up the package.
+
+Use `run.ps1 -PhaseProfile` or `passive/playtest.py --phase-profile` for a separate diagnostic run with per-stage D3D12 timing. The playtest report shows the instrumentation state observed in runtime telemetry. Keep phase timing off for baseline acceptance runs.
+
 - `diag/build.ps1` incrementally builds `diag/build/launch_diag.exe` and its PDB using Ninja and the selected BoxPCXS headers. `-Clean` rebuilds the diagnostic outputs and `-BoxPcXsRoot` selects a checkout outside the standard sibling layout.
 - `passive/playtest.py` -- automated playtest orchestrator with Win32 window discovery, PrintWindow capture, process-memory sampling, scheduled live input, and `--manifest` / `--analyze-only` support.
 - `passive/telemetry_analysis.py` -- parses BoxPCXS telemetry timelines and produces structured reports (exec-list subphases, VRAM peak/steady, descriptor pool, UMA/material stats, indirect clamp batching, FSR Xbox counters, phase profile).

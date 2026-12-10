@@ -583,6 +583,8 @@ def _apply_manifest_defaults(args: argparse.Namespace) -> None:
                 "-NoTrace",
             ]
             mapped_args.append("-EnableD3D12Debug" if args.debug_layer else "-NoDebugLayer")
+            if args.phase_profile:
+                mapped_args.append("-PhaseProfile")
             eff_profile = args.console_profile or passive.get("default_console_profile") or defaults.get("console_profile")
             if eff_profile:
                 mapped_args.extend(["-ConsoleProfile", str(eff_profile)])
@@ -651,6 +653,8 @@ def run_live_playtest(args: argparse.Namespace) -> int:
     env["PC_COMPAT_GAMEINPUT_DISABLE"] = "0"
     env["PC_COMPAT_GAMEINPUT_VIRTUAL_ONLY"] = "1"
     env.update(extra_env)
+    if args.phase_profile:
+        env["PC_COMPAT_D3D12_PHASE_PROFILE"] = "1"
     if args.menu_prewarm:
         env["PC_COMPAT_D3D12_MENU_PREWARM"] = args.menu_prewarm
     env["PC_COMPAT_GAMEINPUT_LIVE_FILE"] = str(live_input_path)
@@ -1190,6 +1194,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--preset", type=str, default="", help="Named mapped preset (defined in runner-manifest.json)")
     p.add_argument("--native-host", action="store_true", help="Launch mapped target inside boxpcxs-host.exe")
     p.add_argument("--debug-layer", action="store_true", help="Enable D3D12 Debug Layer when using mapped runner")
+    p.add_argument("--phase-profile", action="store_true", help="Enable D3D12 per-stage timing in the launched process")
     p.add_argument("--scenario", type=str, default="", help="Optional JSON input schedule")
     p.add_argument("--wait-compute-prewarm", action="store_true",
                    help="Wait for the telemetry compute-prewarm queue to settle before input release")

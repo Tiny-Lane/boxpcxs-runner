@@ -1685,6 +1685,9 @@ def format_console_report(report: Dict[str, Any]) -> str:
     )
     if meta.get("summary_line"):
         lines.append(f"  Summary: {meta['summary_line']}")
+    phase_profile = meta.get("phase_profile_enabled")
+    if phase_profile in (0, 1):
+        lines.append(f"  Stage timing: {'enabled' if phase_profile else 'disabled'}")
     if meta.get("crash_reasons"):
         lines.append(f"  Crash Reasons: {'; '.join(meta['crash_reasons'])}")
     if meta.get("gpu_device_failure"):

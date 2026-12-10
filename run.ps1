@@ -17,6 +17,7 @@ param(
     [switch]$Present,
     [Alias('EnableTrace')][switch]$Trace,
     [Alias('EnableD3D12Debug')][switch]$DebugLayer,
+    [switch]$PhaseProfile,
     [switch]$NoMemoryAudit,
     [ValidateSet('XSS', 'XSX', 'Auto')][string]$ConsoleProfile,
     [ValidateSet('Auto', 'Off', 'FSR')][string]$UpscalerMode,
@@ -159,6 +160,7 @@ if (($Action -eq 'launch' -or $Action -eq 'play') -and $mappedCfg) {
     if ($PSBoundParameters.ContainsKey('EnableDebugger')) { $mappedParams.EnableDebugger = $EnableDebugger }
     if ($PSBoundParameters.ContainsKey('Trace')) { $mappedParams.EnableTrace = $Trace }
     if ($PSBoundParameters.ContainsKey('DebugLayer')) { $mappedParams.EnableD3D12Debug = $DebugLayer }
+    if ($PhaseProfile) { $mappedParams.PhaseProfile = $true }
     if ($EnableWin32DebugHeap) { $mappedParams.EnableWin32DebugHeap = $true }
     if ($ReportPath) { $mappedParams.ReportPath = $ReportPath }
     if ($TelemetryPath) { $mappedParams.TelemetryPath = $TelemetryPath }
@@ -210,6 +212,7 @@ if ($manifestKind -in @('passive_title', 'mapped_title')) {
     if ($Preset) { $playtestArgs += @('--preset', $Preset) }
     if ($NativeHost) { $playtestArgs += '--native-host' }
     if ($DebugLayer) { $playtestArgs += '--debug-layer' }
+    if ($PhaseProfile) { $playtestArgs += '--phase-profile' }
     if ($WaitComputePrewarm) { $playtestArgs += '--wait-compute-prewarm' }
     Write-Host "PASSIVE_RESULT_DIR=$passiveRunDir"
     if ($DryRun) {
@@ -397,7 +400,7 @@ function Invoke-SingleRun([int]$IterIndex) {
         PC_COMPAT_D3D12_TRANSLATED_SHADER_PACK = $packPath
         PC_COMPAT_D3D12_PSO_CACHE_DIR          = $cacheDir
         PC_COMPAT_D3D12_HOST_PREWARM_PSOLIB    = '1'
-        PC_COMPAT_D3D12_PHASE_PROFILE          = $profileSwitches.phase_profile
+        PC_COMPAT_D3D12_PHASE_PROFILE          = if ($PhaseProfile) { '1' } else { $profileSwitches.phase_profile }
         PC_COMPAT_D3D12_SHADER_AUDIT           = $profileSwitches.shader_audit
         PC_COMPAT_TRACE                        = $profileSwitches.trace
         PC_COMPAT_D3D12_DEBUG                  = $profileSwitches.debug

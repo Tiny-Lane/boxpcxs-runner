@@ -303,18 +303,23 @@ class BoxPcXsTestFrameworkTests(unittest.TestCase):
                     "launch_command": [
                         sys.executable,
                         "-c",
-                        "import os; raise SystemExit(os.environ.get('BOXPCXS_TEST_MODE') != 'probe')",
+                        "import os; from pathlib import Path; "
+                        "assert os.environ.get('BOXPCXS_TEST_MODE') == 'probe'; "
+                        "mode = int(os.environ['PC_COMPAT_D3D12_PHASE_PROFILE']); "
+                        "Path(os.environ['BOXPCXS_RUNNER_TELEMETRY_FILE']).write_text("
+                        "f'[pc_compat][telemetry_meta] phase_profile_enabled={mode}\\n', encoding='utf-8')",
                     ],
                     "duration_seconds": 1,
                 },
-                "defaults": {"mode": "probe", "out_root": str(output_dir)},
+                "defaults": {"mode": "probe", "out_root": str(output_dir),
+                             "env": {"PC_COMPAT_D3D12_PHASE_PROFILE": "0"}},
                 "validation": {},
             }
             manifest_path = root / "manifest.json"
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
             completed = subprocess.run(
                 [powershell, "-NoProfile", "-File", str(FW_ROOT / "run.ps1"),
-                 "-Manifest", str(manifest_path)],
+                 "-Manifest", str(manifest_path), "-PhaseProfile"],
                 cwd=FW_ROOT,
                 check=False,
                 capture_output=True,
@@ -324,6 +329,9 @@ class BoxPcXsTestFrameworkTests(unittest.TestCase):
             self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
             reports = list(output_dir.rglob("playtest_report.json"))
             self.assertEqual(len(reports), 1)
+            report = json.loads(reports[0].read_text(encoding="utf-8"))
+            self.assertEqual(report["meta"]["phase_profile_enabled"], 1)
+            self.assertIn("Stage timing: enabled", completed.stdout)
 
     def test_repeat_summary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
