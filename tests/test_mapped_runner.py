@@ -106,6 +106,10 @@ class MappedRunnerTests(unittest.TestCase):
             self.assertEqual(plan["package_id"], "SAMPLE_PKG")
             self.assertEqual(Path(plan["shader_pack"]).resolve(), default_pack.resolve())
 
+            untimed = self._run(manifest_path, "-Action", "play", "-TimeoutSeconds", "0", "-DryRun")
+            self.assertEqual(untimed.returncode, 0, msg=untimed.stderr + untimed.stdout)
+            self.assertEqual(json.loads(untimed.stdout)["timeout_ms"], 0)
+
             # Preset validation enforces required profile/upscaler and switches shader pack.
             preset_ok = self._run(
                 manifest_path, "-Action", "launch", "-ConsoleProfile", "XSS",

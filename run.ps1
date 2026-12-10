@@ -138,7 +138,7 @@ if (($Action -eq 'launch' -or $Action -eq 'play') -and $mappedCfg) {
     $mappedScript = Join-Path $fwRoot 'mapped/launch_mapped.ps1'
     $mappedParams = @{ Manifest = $manifestPath }
     if ($Action -eq 'play') { $mappedParams.Playable = $true }
-    if ($TimeoutSeconds -gt 0) { $mappedParams.TimeoutMs = $TimeoutSeconds * 1000 }
+    if ($PSBoundParameters.ContainsKey('TimeoutSeconds')) { $mappedParams.TimeoutMs = $TimeoutSeconds * 1000 }
     if ($RuntimeBin) { $mappedParams.DllDirectory = [System.IO.Path]::GetFullPath($RuntimeBin) }
     if ($ConsoleProfile) { $mappedParams.ConsoleProfile = $ConsoleProfile }
     if ($UpscalerMode) { $mappedParams.UpscalerMode = $UpscalerMode }

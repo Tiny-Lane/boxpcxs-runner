@@ -1001,7 +1001,7 @@ int wmain(int argc, wchar_t** argv) {
         }
     }
     if (positional.size() != 5u) {
-        std::wcerr << L"Usage: launch_diag [--no-debugger] [--enable-win32-debug-heap] [--hosted-image <original> <prepared>] [--stop-event <name>] <target_exe> <dll_dir> <workdir> <timeout_ms> <log_file>\n";
+        std::wcerr << L"Usage: launch_diag [--no-debugger] [--enable-win32-debug-heap] [--hosted-image <original> <prepared>] [--stop-event <name>] <target_exe> <dll_dir> <workdir> <timeout_ms (0 for none)> <log_file>\n";
         return 2;
     }
     const wchar_t* targetExe = positional[0];
@@ -1106,13 +1106,17 @@ int wmain(int argc, wchar_t** argv) {
         while (!exited) {
             const ULONGLONG elapsed = GetTickCount64() - started;
             if (stop.GraceExpired(process.dwProcessId, log)) { forceStop = true; break; }
-            if (sampleEnabled && !stop.deadline && elapsed >= nextSample && elapsed < timeout) {
+            if (sampleEnabled && !stop.deadline && elapsed >= nextSample && (!timeout || elapsed < timeout)) {
                 sampleLiveThreads(log, process.hProcess, process.dwProcessId, elapsed);
                 nextSample = GetTickCount64() - started + 5000ull;
             }
-            if (!stop.deadline && elapsed >= timeout) { timedOut = true; break; }
-            const ULONGLONG waitSlice = stop.deadline ? 100ull : (std::min<ULONGLONG>)(100ull, timeout - elapsed);
-            const DWORD waitRes = WaitForSingleObject(process.hProcess, static_cast<DWORD>(waitSlice));
+            if (timeout && !stop.deadline && elapsed >= timeout) { timedOut = true; break; }
+            // An untimed, passive run can block on the process without polling.
+            DWORD waitSlice = stop.event || sampleEnabled ? 100u : INFINITE;
+            if (timeout && !stop.deadline) {
+                waitSlice = static_cast<DWORD>((std::min<ULONGLONG>)(waitSlice, timeout - elapsed));
+            }
+            const DWORD waitRes = WaitForSingleObject(process.hProcess, waitSlice);
             if (waitRes == WAIT_OBJECT_0) {
                 exited = true;
                 break;
@@ -1161,7 +1165,7 @@ int wmain(int argc, wchar_t** argv) {
     const auto started = GetTickCount64();
     while (!exited && !fatal) {
         if (stop.GraceExpired(process.dwProcessId, log)) { forceStop = true; break; }
-        if (!stop.deadline && GetTickCount64() - started >= timeout) { timedOut = true; break; }
+        if (timeout && !stop.deadline && GetTickCount64() - started >= timeout) { timedOut = true; break; }
         DEBUG_EVENT event{};
         if (!WaitForDebugEvent(&event, 100)) {
             const DWORD code = GetLastError();

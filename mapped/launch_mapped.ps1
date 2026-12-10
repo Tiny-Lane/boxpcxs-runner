@@ -178,8 +178,8 @@ if (-not $PSBoundParameters.ContainsKey('NoDebugger')) {
         else { $Playable -and (Get-IniBool 'noDebugger' $true) }
 }
 
-# Resolve timeout (Playable defaults to 600s; otherwise manifest default or 15s).
-if ($TimeoutMs -le 0) {
+# An explicit zero is an untimed session. Omission uses the existing defaults.
+if (-not $PSBoundParameters.ContainsKey('TimeoutMs')) {
     if ($Playable) {
         $TimeoutMs = [int](Get-OptionalProp $mappedCfg 'playable_timeout_ms' 600000)
         if ((Get-MappedSetting 'Launcher' 'runTimeout') -match '^(120|180|300|600)s$') {
@@ -196,8 +196,8 @@ if ($TimeoutMs -le 0) {
         }
     }
 }
-if ($TimeoutMs -lt 1 -or $TimeoutMs -gt 600000) {
-    throw "Effective TimeoutMs ($TimeoutMs) must be within [1, 600000]."
+if ($TimeoutMs -lt 0 -or $TimeoutMs -gt 600000) {
+    throw "Effective TimeoutMs ($TimeoutMs) must be within [0, 600000]."
 }
 
 # Resolve optional named preset (e.g., locked benchmark shader pack + ABI check).
@@ -535,7 +535,7 @@ if ($Playable) {
     Write-Host ("  DLL Dir     : {0}" -f $dllPath)
     Write-Host ("  Session Log : {0}" -f $report)
     Write-Host ("  Telemetry   : {0}" -f $(if (-not $effectiveTelemetryFile) { 'Debugger trace stream' } else { $effectiveTelemetryFile }))
-    Write-Host ("  Timeout     : {0} ms" -f $TimeoutMs)
+    Write-Host ("  Timeout     : {0}" -f $(if ($TimeoutMs) { "$TimeoutMs ms" } else { 'None' }))
     Write-Host ("  Diagnostics : debugger={0} debug_layer={1} trace={2}" -f (-not $NoDebugger), (-not $NoDebugLayer), (-not $NoTrace))
     Write-Host ("  Mouse Look  : {0}" -f $(if ($EnableMouseLook) { 'Always ON (PC_COMPAT_GAMEINPUT_MOUSE=1)' } else { 'Hold RMB inside window / I,J,K,L' }))
     Write-Host '============================================================'
