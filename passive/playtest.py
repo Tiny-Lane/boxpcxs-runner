@@ -582,8 +582,7 @@ def _apply_manifest_defaults(args: argparse.Namespace) -> None:
                 "-NoDebugger",
                 "-NoTrace",
             ]
-            if not args.debug_layer:
-                mapped_args.append("-NoDebugLayer")
+            mapped_args.append("-EnableD3D12Debug" if args.debug_layer else "-NoDebugLayer")
             eff_profile = args.console_profile or passive.get("default_console_profile") or defaults.get("console_profile")
             if eff_profile:
                 mapped_args.extend(["-ConsoleProfile", str(eff_profile)])

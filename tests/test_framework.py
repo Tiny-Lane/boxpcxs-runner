@@ -332,14 +332,18 @@ class BoxPcXsTestFrameworkTests(unittest.TestCase):
             for idx, med in enumerate((2.10, 2.00, 2.30), start=1):
                 d = root / f"r{idx}"
                 d.mkdir()
+                run = {"verdict": 0, "checks": {"RESULT": {"median_ms": med, "record_avg_ms": 0.2}}}
+                if idx == 3:
+                    run["structured_result"] = {"timing": {"median_ms": 2.20, "record_avg_ms": None}}
                 (d / "report.json").write_text(
-                    json.dumps({"runs": {"xbox-warm": {"verdict": 0, "checks": {"RESULT": {"median_ms": med, "record_avg_ms": 0.2}}}}}),
+                    json.dumps({"runs": {"xbox-warm": run}}),
                     encoding="utf-8",
                 )
                 dirs.append(d)
             summary = summarize_repeats(dirs, root / "out")
             self.assertAlmostEqual(summary["aggregate"]["median_ms"]["median"], 2.10, places=4)
-            self.assertAlmostEqual(summary["aggregate"]["median_ms"]["spread"], 0.30, places=4)
+            self.assertAlmostEqual(summary["aggregate"]["median_ms"]["spread"], 0.20, places=4)
+            self.assertEqual(summary["runs"][2]["record_avg_ms"], 0.2)
 
 
 if __name__ == "__main__":
