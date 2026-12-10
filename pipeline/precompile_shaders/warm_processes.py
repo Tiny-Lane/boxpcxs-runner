@@ -5,12 +5,18 @@ import concurrent.futures
 import os
 import math
 from pathlib import Path
+import stat
 import subprocess
 import tempfile
 import time
 
 def is_sha256(value):
     return len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def pack_file_identity(pack):
+    info = pack.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
 
 def load_pack_plan(host, pack, timeout):
@@ -262,10 +268,52 @@ def select_graphics_records(directory, start=0, limit=None, fingerprint=None, gp
         warm_dir = resolve_graphics_warm_dir(directory, fingerprint)
     if warm_dir is None or not warm_dir.is_dir():
         return []
-    records = sorted((p.stem, p.stat().st_size)
-                     for p in warm_dir.glob("*.gpr")
-                     if is_sha256(p.stem) and p.is_file())
+    records = []
+    for path in warm_dir.glob("*.gpr"):
+        if not is_sha256(path.stem):
+            continue
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            # A prune or atomic replacement can remove a listed entry.
+            continue
+        if stat.S_ISREG(info.st_mode):
+            records.append((path.stem, info.st_size))
+    records.sort()
     return records[start:] if limit is None else records[start:start + limit]
+
+
+def run_persistent_stage(args, targets, jobs, cache_dir, graphics_dir=None):
+    # Keep the potentially large library open exactly once per stage.
+    # The native host bounds its in-flight compile window independently.
+    hashes = [sha for sha, _ in targets]
+    expected = set(hashes)
+    counts = collections.Counter()
+    completed = set()
+    started = time.monotonic()
+
+    def notify(sha, outcome):
+        if sha not in expected or sha in completed:
+            return
+        completed.add(sha)
+        counts[outcome[0]] += 1
+        if len(completed) % 10 == 1 or len(completed) == len(targets):
+            print(f"[{len(completed)}/{len(targets)}] compiled={counts['warmed']} driver_warmed=0 "
+                  f"cached={counts['cached']} failed={counts['failed']} "
+                  f"elapsed={time.monotonic()-started:.2f}s", flush=True)
+
+    timeout = args.timeout * max(1, math.ceil(len(targets) / args.batch_size))
+    outcome, _ = run_host_batch(args.pack, hashes, timeout, jobs, args.host_exe,
+                                graphics_dir, args.gpr_source_dir, cache_dir=cache_dir,
+                                persist_library=True, progress=notify)
+    if not outcome:
+        return 1
+    # Reconcile any rows written between the final report poll and exit.
+    final = collections.Counter(state for state, _ in outcome.values())
+    print(f"Summary: total={len(targets)} compiled={final['warmed']} driver_warmed=0 "
+          f"cached={final['cached']} failed=0 skipped=0 elapsed={time.monotonic()-started:.2f}s",
+          flush=True)
+    return 0
 
 
 def main():
@@ -273,6 +321,8 @@ def main():
     parser.add_argument("--exe", type=Path)
     parser.add_argument("--graphics", action="store_true",
                         help="Replay captured native Graphics PSO records using the native host")
+    parser.add_argument("--graphics-after-compute", action="store_true",
+                        help="After persistent Compute prewarm, replay captured Graphics for the same pack")
     parser.add_argument("--list-graphics-targets", action="store_true",
                         help="Print sorted pack-isolated warm_graphics_v1 target hashes and exit")
     parser.add_argument("--gpr-source-dir", type=Path,
@@ -328,6 +378,10 @@ def main():
         parser.error("combined PSO worker count must be at most 8")
     if args.persist_library and (not hosted or args.processes != 1):
         parser.error("--persist-library requires a single native host process")
+    if args.graphics_after_compute and (not args.persist_library or args.graphics or args.known_compute or
+                                        args.static_only or args.start_index or args.limit is not None or
+                                        args.max_record_bytes is not None):
+        parser.error("--graphics-after-compute requires unfiltered persistent Compute prewarm")
     if args.host_exe and not args.host_exe.is_file():
         parser.error("host executable does not exist")
     if args.gpr_source_dir is not None and not args.graphics:
@@ -348,6 +402,7 @@ def main():
             common += ["--" + name.replace("_", "-"), str(value)]
     if args.warp:
         common += ["--warp"]
+    pack_identity = pack_file_identity(args.pack) if args.graphics_after_compute else None
     graphics_dir = None
     if hosted and args.gpr_source_dir is None:
         fingerprint, pack_targets = load_pack_plan(args.host_exe, args.pack, args.timeout)
@@ -388,7 +443,8 @@ def main():
             select += ["--start-index", str(args.start_index)]
         if args.limit is not None:
             select += ["--limit", str(args.limit)]
-        listed = subprocess.run(select, capture_output=True, text=True, errors="replace", check=True)
+        listed = subprocess.run(select, capture_output=True, text=True, errors="replace", check=True,
+                                timeout=args.timeout)
         targets = [(s, int(n)) for line in listed.stdout.splitlines()
                    if line.startswith("TARGET ") for _, s, n in [line.split()]]
     if not targets:
@@ -397,36 +453,20 @@ def main():
     # large shader at the tail. Native compiler still owns exact selection.
     targets.sort(key=lambda item: (-item[1], item[0]))
     if args.persist_library:
-        # Keep the potentially large library open exactly once per stage.
-        # The native host bounds its in-flight compile window independently.
-        hashes = [sha for sha, _ in targets]
-        expected = set(hashes)
-        counts = collections.Counter()
-        completed = set()
-        started = time.monotonic()
-
-        def notify(sha, outcome):
-            if sha not in expected or sha in completed:
-                return
-            completed.add(sha)
-            counts[outcome[0]] += 1
-            if len(completed) % 10 == 1 or len(completed) == len(targets):
-                print(f"[{len(completed)}/{len(targets)}] compiled={counts['warmed']} driver_warmed=0 "
-                      f"cached={counts['cached']} failed={counts['failed']} "
-                      f"elapsed={time.monotonic()-started:.2f}s", flush=True)
-
-        timeout = args.timeout * max(1, math.ceil(len(targets) / args.batch_size))
-        outcome, _ = run_host_batch(args.pack, hashes, timeout, host_jobs, args.host_exe,
-                                    graphics_dir, args.gpr_source_dir, cache_dir=cache_dir,
-                                    persist_library=True, progress=notify)
-        if not outcome:
-            return 1
-        # Reconcile any rows written between the final report poll and exit.
-        final = collections.Counter(state for state, _ in outcome.values())
-        print(f"Summary: total={len(targets)} compiled={final['warmed']} driver_warmed=0 "
-              f"cached={final['cached']} failed=0 skipped=0 elapsed={time.monotonic()-started:.2f}s",
-              flush=True)
-        return 0
+        status = run_persistent_stage(args, targets, host_jobs, cache_dir, graphics_dir)
+        if status or not args.graphics_after_compute:
+            return status
+        # Keep the two native stages on the pack selected by the original
+        # warm-list even when an outside build replaces the file in place.
+        if pack_file_identity(args.pack) != pack_identity:
+            raise RuntimeError("shader pack changed during Compute prewarm")
+        print("Starting captured Graphics PSO prewarm...", flush=True)
+        graphics_targets = select_graphics_records(cache_dir, fingerprint=fingerprint)
+        if not graphics_targets:
+            print("Graphics prewarm skipped: no captured replay records", flush=True)
+            return 0
+        graphics_targets.sort(key=lambda item: (-item[1], item[0]))
+        return run_persistent_stage(args, graphics_targets, 1, cache_dir, cache_dir)
     batch_count = (len(targets) + args.batch_size - 1) // args.batch_size
     batches = collections.deque(
         [sha for sha, _ in targets[i::batch_count]] for i in range(batch_count)

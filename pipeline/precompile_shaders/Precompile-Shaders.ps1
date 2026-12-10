@@ -54,6 +54,14 @@ $d3dRoot = $BoxPcXsRoot
 if (-not $d3dRoot) { $d3dRoot = $env:BOXPCXS_ROOT }
 if (-not $d3dRoot) { $d3dRoot = Join-Path $toolDir '..\..\..\boxpcxs' }
 $d3dRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($d3dRoot)
+$jobBudget = Join-Path $d3dRoot 'tools\BuildJobBudget.ps1'
+$workerLimit = if (Test-Path -LiteralPath $jobBudget -PathType Leaf) {
+    . $jobBudget
+    [Math]::Min(8, (Get-BoxPcXsBuildJobLimit))
+} else {
+    # NativeHost can run from a deployed runtime without the BoxPCXS sources.
+    [Math]::Clamp([int][Math]::Floor([Environment]::ProcessorCount / 3), 1, 8)
+}
 
 # Normal precompile uses the runtime binaries. Keep the standalone CLI for
 # its adapter, force, inspect and build-only diagnostic workflows.
@@ -73,7 +81,6 @@ if (($NativeHost -and -not $BuildOnly) -or ($PackPath -and -not $standaloneOnly)
         throw "Build and deploy boxpcxs-host.exe and d3d12_xs.dll before prewarming: $nativeBin"
     }
     $persistLibrary = -not $NativeHost -and -not $WarmDriverCache -and $Processes -eq 0
-    $workerLimit = [Math]::Clamp(([Environment]::ProcessorCount -shr 1), 1, 8)
     if ($Processes -eq 0) {
         $Processes = if ($persistLibrary) { 1 } else { [Math]::Min(4, $workerLimit) }
     }
@@ -92,22 +99,17 @@ if (($NativeHost -and -not $BuildOnly) -or ($PackPath -and -not $standaloneOnly)
     if ($StartIndex -gt 0) { $workerArgs += @('--start-index', $StartIndex.ToString()) }
     if ($Limit -gt 0) { $workerArgs += @('--limit', $Limit.ToString()) }
     if ($MaxRecordBytes -gt 0) { $workerArgs += @('--max-record-bytes', $MaxRecordBytes.ToString()) }
-    $controller = Join-Path $toolDir 'warm_processes.py'
-    & python $controller @workerArgs
-    $code = $LASTEXITCODE
-    # A normal GUI/CLI request warms both stages. Graphics is replayed only
-    # for this pack's captured records; explicit compute filters stay compute-only.
-    if ($code -eq 0 -and $persistLibrary -and -not ($KnownCompute -or $StaticOnly -or
+    # A normal GUI/CLI request reuses the native pack plan for both stages.
+    if ($persistLibrary -and -not ($KnownCompute -or $StaticOnly -or
         $StartIndex -gt 0 -or $Limit -gt 0 -or $MaxRecordBytes -gt 0)) {
-        Write-Host 'Starting captured Graphics PSO prewarm...'
-        $workerArgs[[Array]::IndexOf($workerArgs, '--host-jobs') + 1] = '1'
-        & python $controller @workerArgs --graphics --skip-missing-graphics
-        $code = $LASTEXITCODE
+        $workerArgs += '--graphics-after-compute'
     }
-    exit $code
+    & python (Join-Path $toolDir 'warm_processes.py') @workerArgs
+    exit $LASTEXITCODE
 }
 
-if ($Jobs -le 0) { $Jobs = [Math]::Clamp(([Environment]::ProcessorCount -shr 1), 1, 8) }
+if ($Processes -gt $workerLimit) { throw "Total prewarm job budget is $workerLimit workers." }
+$Jobs = if ($Jobs -eq 0) { $workerLimit } else { [Math]::Min($Jobs, $workerLimit) }
 if (-not (Test-Path -LiteralPath (Join-Path $d3dRoot 'd3d12_xs\scarlett_translated_shader_cache.h') -PathType Leaf)) {
     throw "BoxPCXS source tree is incomplete: $d3dRoot"
 }
@@ -153,19 +155,46 @@ if ($BuildOnly) {
     return
 }
 
-$cliArgs = @('--jobs', $Jobs.ToString())
+$selectionArgs = @()
 if (-not [string]::IsNullOrWhiteSpace($PackPath)) {
-    $cliArgs += @('--pack', $PackPath)
+    $selectionArgs += @('--pack', $PackPath)
 }
 if (-not [string]::IsNullOrWhiteSpace($OutDir)) {
-    $cliArgs += @('--out-dir', $OutDir)
+    $selectionArgs += @('--out-dir', $OutDir)
 }
 if ($Adapter -ge 0) {
-    $cliArgs += @('--adapter', $Adapter.ToString())
+    $selectionArgs += @('--adapter', $Adapter.ToString())
 }
 if ($Warp) {
-    $cliArgs += '--warp'
+    $selectionArgs += '--warp'
 }
+if ($KnownCompute) {
+    $selectionArgs += '--known-compute'
+}
+if ($StaticOnly) {
+    $selectionArgs += '--static-only'
+}
+if ($StartIndex -gt 0) {
+    $selectionArgs += @('--start-index', $StartIndex.ToString())
+}
+if ($Limit -gt 0) {
+    $selectionArgs += @('--limit', $Limit.ToString())
+}
+if ($MaxRecordBytes -gt 0) {
+    $selectionArgs += @('--max-record-bytes', $MaxRecordBytes.ToString())
+}
+
+if ($Processes -gt 0) {
+    if ($Force -or $ForceSave -or $IncludeStaticSamplers -or $Inspect) {
+        throw 'Independent driver-cache workers cannot write or inspect the shared PSO library.'
+    }
+    $workerArgs = @('--exe', $exePath, '--processes', $Processes.ToString(),
+        '--batch-size', $BatchSize.ToString(), '--timeout', $BatchTimeout.ToString()) + $selectionArgs
+    & python (Join-Path $toolDir 'warm_processes.py') @workerArgs
+    exit $LASTEXITCODE
+}
+
+$cliArgs = @('--jobs', $Jobs.ToString()) + $selectionArgs
 if ($Force) {
     $cliArgs += '--force'
 }
@@ -178,45 +207,11 @@ if ($IncludeStaticSamplers) {
 if ($WarmDriverCache) {
     $cliArgs += '--warm-driver-cache'
 }
-if ($KnownCompute) {
-    $cliArgs += '--known-compute'
-}
-if ($StaticOnly) {
-    $cliArgs += '--static-only'
-}
-if ($StartIndex -gt 0) {
-    $cliArgs += @('--start-index', $StartIndex.ToString())
-}
-if ($Limit -gt 0) {
-    $cliArgs += @('--limit', $Limit.ToString())
-}
-if ($MaxRecordBytes -gt 0) {
-    $cliArgs += @('--max-record-bytes', $MaxRecordBytes.ToString())
-}
 if ($Inspect) {
     $cliArgs += '--inspect'
 }
 if ($Quiet) {
     $cliArgs += '--quiet'
-}
-
-if ($Processes -gt 0) {
-    if ($Force -or $ForceSave -or $IncludeStaticSamplers -or $Inspect) {
-        throw 'Independent driver-cache workers cannot write or inspect the shared PSO library.'
-    }
-    $workerArgs = @('--exe', $exePath, '--processes', $Processes.ToString(),
-        '--batch-size', $BatchSize.ToString(), '--timeout', $BatchTimeout.ToString())
-    if ($PackPath) { $workerArgs += @('--pack', $PackPath) }
-    if ($OutDir) { $workerArgs += @('--out-dir', $OutDir) }
-    if ($Adapter -ge 0) { $workerArgs += @('--adapter', $Adapter.ToString()) }
-    if ($Warp) { $workerArgs += '--warp' }
-    if ($KnownCompute) { $workerArgs += '--known-compute' }
-    if ($StaticOnly) { $workerArgs += '--static-only' }
-    if ($StartIndex -gt 0) { $workerArgs += @('--start-index', $StartIndex.ToString()) }
-    if ($Limit -gt 0) { $workerArgs += @('--limit', $Limit.ToString()) }
-    if ($MaxRecordBytes -gt 0) { $workerArgs += @('--max-record-bytes', $MaxRecordBytes.ToString()) }
-    & python (Join-Path $toolDir 'warm_processes.py') @workerArgs
-    exit $LASTEXITCODE
 }
 & $exePath @cliArgs
 exit $LASTEXITCODE

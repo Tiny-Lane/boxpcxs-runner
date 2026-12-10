@@ -193,6 +193,73 @@ class NativePackPlanTests(unittest.TestCase):
                 self._load_report(report)
 
 
+class ChainedPersistentPrewarmTests(unittest.TestCase):
+    def test_chained_stages_share_the_pack_plan_and_keep_separate_workers(self):
+        for captured in (False, True):
+            with self.subTest(captured=captured), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                pack = root / "shaders.pcshp"
+                host = root / "boxpcxs-host.exe"
+                pack.touch()
+                host.touch()
+                args = ["warm_processes.py", "--host-exe", str(host), "--pack", str(pack),
+                        "--processes", "1", "--host-jobs", "4", "--persist-library",
+                        "--graphics-after-compute"]
+                stages = []
+
+                def run_batch(path, hashes, timeout, jobs, executable, graphics_dir, source, **options):
+                    self.assertEqual(path, pack)
+                    self.assertEqual(executable, host)
+                    self.assertEqual(options["cache_dir"], root)
+                    self.assertTrue(options["persist_library"])
+                    stages.append((hashes, jobs, graphics_dir))
+                    if captured and graphics_dir is None:
+                        # Captures can arrive while Compute is in flight.
+                        folder = resolve_graphics_warm_dir(root, 17)
+                        folder.mkdir(parents=True)
+                        (folder / f"{B}.gpr").write_bytes(b"captured state")
+                    return {sha: ("cached", 0) for sha in hashes}, None
+
+                with mock.patch.object(sys, "argv", args), \
+                        mock.patch.dict(os.environ, {}, clear=True), \
+                        mock.patch("warm_processes.load_pack_plan", return_value=(17, {A: (42, False)})) as load, \
+                        mock.patch("warm_processes.run_host_batch", side_effect=run_batch), \
+                        mock.patch("builtins.print"):
+                    self.assertEqual(main(), 0)
+                load.assert_called_once_with(host, pack, 180)
+                self.assertEqual(stages, [([A], 4, None), ([B], 1, root)] if captured else [([A], 4, None)])
+
+    def test_no_graphics_after_failed_compute_or_pack_change(self):
+        for changed in (False, True):
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                pack = root / "shaders.pcshp"
+                host = root / "boxpcxs-host.exe"
+                pack.touch()
+                host.touch()
+                args = ["warm_processes.py", "--host-exe", str(host), "--pack", str(pack),
+                        "--processes", "1", "--persist-library", "--graphics-after-compute"]
+
+                def run_batch(*_params, **_opts):
+                    if changed:
+                        pack.write_bytes(b"replacement")
+                        return {A: ("cached", 0)}, None
+                    return {}, None
+
+                with mock.patch.object(sys, "argv", args), \
+                        mock.patch("warm_processes.load_pack_plan", return_value=(17, {A: (42, False)})), \
+                        mock.patch("warm_processes.run_host_batch", side_effect=run_batch) as worker, \
+                        mock.patch("warm_processes.select_graphics_records") as select, \
+                        mock.patch("builtins.print"):
+                    if changed:
+                        with self.assertRaisesRegex(RuntimeError, "shader pack changed"):
+                            main()
+                    else:
+                        self.assertEqual(main(), 1)
+                worker.assert_called_once()
+                select.assert_not_called()
+
+
 class GraphicsWarmDirResolutionTests(unittest.TestCase):
     def test_exact_pack_fingerprint_beats_legacy_active_pointer(self):
         with tempfile.TemporaryDirectory() as td:
@@ -245,6 +312,15 @@ class GraphicsWarmDirResolutionTests(unittest.TestCase):
                 self.assertEqual(main(), 0)
             load.assert_called_once_with(Path("boxpcxs-host.exe"), Path("shaders.pcshp"), 180)
             self.assertEqual(emit.call_args_list, [mock.call(A), mock.call(B)])
+
+    def test_pruned_capture_does_not_interrupt_graphics_selection(self):
+        with tempfile.TemporaryDirectory() as td:
+            directory = Path(td)
+            expired = directory / f"{A}.gpr"
+            existing = directory / f"{B}.gpr"
+            existing.write_bytes(b"state")
+            with mock.patch.object(Path, "glob", return_value=iter([expired, existing])):
+                self.assertEqual(select_graphics_records(directory, gpr_source_dir=directory), [(B, 5)])
 
 
 if __name__ == "__main__":
