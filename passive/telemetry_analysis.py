@@ -1613,7 +1613,7 @@ def analyze_verify_dir(
     recording_workload = telemetry.get("recording_workload") if isinstance(telemetry.get("recording_workload"), dict) else {}
     pso_prewarm = {
         k: telemetry[k]
-        for k in ("compute_prewarm", "graphics_prewarm", "pso_pipeline_telemetry")
+        for k in ("compute_prewarm", "graphics_prewarm", "menu_prewarm", "pso_pipeline_telemetry")
         if isinstance(telemetry.get(k), dict) and telemetry[k]
     }
     fsr_xbox_stats = _extract_fsr_xbox_stats(
@@ -2003,6 +2003,7 @@ def format_console_report(report: Dict[str, Any]) -> str:
     if isinstance(pso_prewarm, dict) and pso_prewarm:
         cp = pso_prewarm.get("compute_prewarm", {})
         gp = pso_prewarm.get("graphics_prewarm", {})
+        mp = pso_prewarm.get("menu_prewarm", {})
         pw_parts: List[str] = []
         if isinstance(cp, dict) and cp:
             pw_parts.append(f"cs={_fmt_num(cp.get('ready'))}/{_fmt_num(cp.get('queued'))}(fail={_fmt_num(cp.get('failed'))})")
@@ -2010,6 +2011,12 @@ def format_console_report(report: Dict[str, Any]) -> str:
             pw_parts.append(
                 f"gfx={_fmt_num(gp.get('ready'))}/{_fmt_num(gp.get('queued'))}"
                 f"(stale={_fmt_num(gp.get('stale'))},fail={_fmt_num(gp.get('failed'))})"
+            )
+        if isinstance(mp, dict) and mp:
+            pw_parts.append(
+                f"menu={mp.get('state', '?')}/{mp.get('reason', '?')}"
+                f"(cached={_fmt_num(mp.get('cached'))},comp={_fmt_num(mp.get('compiled'))},"
+                f"ms={_fmt_num(mp.get('elapsedMs'))})"
             )
         if isinstance(rec_work, dict) and rec_work:
             pw_parts.append(f"csRec={_fmt_num(rec_work.get('nativeCsTotal'))}")

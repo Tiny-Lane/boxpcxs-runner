@@ -37,6 +37,8 @@ param(
     [ValidateSet('Native', 'Quality', 'Balanced', 'Performance', 'UltraPerformance')]
     [string]$UpscalerQuality,
     [string]$FsrSharpness,
+    [ValidateSet('auto', '1', '0', 'cold_only')]
+    [string]$MenuPrewarm,
     [switch]$DryRun
 )
 
@@ -792,6 +794,10 @@ try {
     if (-not [string]::IsNullOrWhiteSpace($FsrSharpness)) {
         Set-ScopedEnv 'PC_COMPAT_FSR_SHARPNESS' $FsrSharpness
         Write-Host "FSR sharpness set (-FsrSharpness): $FsrSharpness"
+    }
+    if (-not [string]::IsNullOrWhiteSpace($MenuPrewarm)) {
+        Set-ScopedEnv 'PC_COMPAT_D3D12_MENU_PREWARM' $MenuPrewarm
+        Write-Host "Menu PSO prewarm mode set (-MenuPrewarm): $MenuPrewarm"
     }
 
     if (-not [string]::IsNullOrWhiteSpace($GameInputScript)) {

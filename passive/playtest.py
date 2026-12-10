@@ -206,12 +206,24 @@ def capture_window_png(hwnd: int, out_path: Path) -> Dict[str, Any]:
             return result
         img = Image.frombuffer("RGBA", (w, h), buf.raw, "raw", "BGRA", 0, 1).convert("RGB")
         non_solid = _probe_non_solid(img)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        img.save(str(out_path), format="PNG")
+        partial_path = out_path.with_suffix(".png.tmp")
+        try:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            img.save(str(partial_path), format="PNG")
+            size_bytes = partial_path.stat().st_size
+            partial_path.replace(out_path)
+        except OSError as exc:
+            # A failed screenshot must leave telemetry active and never publish a partial PNG.
+            try:
+                partial_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            print(f"[auto_playtest] screenshot {out_path.name} failed: {exc}", file=sys.stderr, flush=True)
+            return result
         result["ok"] = True
         result["width"] = w
         result["height"] = h
-        result["size_bytes"] = out_path.stat().st_size
+        result["size_bytes"] = size_bytes
         result["is_non_solid"] = non_solid
         return result
     finally:
@@ -637,6 +649,8 @@ def run_live_playtest(args: argparse.Namespace) -> int:
 
     env = os.environ.copy()
     env.update(extra_env)
+    if args.menu_prewarm:
+        env["PC_COMPAT_D3D12_MENU_PREWARM"] = args.menu_prewarm
     env["PC_COMPAT_GAMEINPUT_LIVE_FILE"] = str(live_input_path)
     env["PC_COMPAT_TELEMETRY_FILE"] = str(telemetry_path)
     env["BOXPCXS_RUNNER_LIVE_INPUT_FILE"] = str(live_input_path)
@@ -969,7 +983,22 @@ def run_live_playtest(args: argparse.Namespace) -> int:
                     # Stay in the real title UI while the actual game device compiles.
                     # No sleeps on game threads, synthetic completion or watchdog changes.
                     gate_wait = False
-                    if args.wait_compute_prewarm and phase == "ui_menu":
+                    if phase == "ui_menu":
+                        menu_pw = last_tel_parsed.get("menu_prewarm", {})
+                        if isinstance(menu_pw, dict) and menu_pw.get("hold") == 1:
+                            gate_wait = True
+                            prewarm_released = False
+                            if now_wall - prewarm_last_report_wall >= 5.0:
+                                print(
+                                    f"[auto_playtest] t={elapsed_wall:6.1f}s menu prewarm hold: "
+                                    f"state={menu_pw.get('state')} "
+                                    f"cs={menu_pw.get('csDone')}/{menu_pw.get('csTotal')} "
+                                    f"gfx={menu_pw.get('gfxDone')}/{menu_pw.get('gfxTotal')} "
+                                    f"cached={menu_pw.get('cached')} compiled={menu_pw.get('compiled')}",
+                                    flush=True,
+                                )
+                                prewarm_last_report_wall = now_wall
+                    if not gate_wait and args.wait_compute_prewarm and phase == "ui_menu":
                         warm = last_tel_parsed.get("compute_prewarm", {})
                         queued = warm.get("queued")
                         ready = warm.get("ready")
@@ -1161,6 +1190,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--scenario", type=str, default="", help="Optional JSON input schedule")
     p.add_argument("--wait-compute-prewarm", action="store_true",
                    help="Wait for the telemetry compute-prewarm queue to settle before input release")
+    p.add_argument("--menu-prewarm", choices=("", "auto", "1", "0", "cold_only"), default="",
+                   help="Override PC_COMPAT_D3D12_MENU_PREWARM for startup/menu PSO prewarm hold")
     p.add_argument(
         "--no-capture",
         action="store_true",
