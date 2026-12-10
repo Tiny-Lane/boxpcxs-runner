@@ -14,6 +14,7 @@ from collectors.telemetry_fields import parse_telemetry_text  # noqa: E402
 from collectors.timeline import read_memory_timeline, read_telemetry_timeline  # noqa: E402
 from validators.validate_run import (  # noqa: E402
     compare_with_baseline,
+    extract_stage_timings,
     parse_kv_fields,
     read_text,
 )
@@ -180,21 +181,19 @@ def generate_report(run_dir: Path, baseline_dir: Path | None = None) -> dict[str
         if r["status"] == "not_run":
             lines.append(f"| {name} | not run | — | — | — | — | — | — | — | — |")
             continue
-        res = r["checks"].get("RESULT", {})
-        phase = r["checks"].get("PHASE", {})
         pres = r["checks"].get("PRESENT_CHECK", {})
         sr = r.get("structured_result") or {}
-        timing = sr.get("timing") or {}
+        timing = extract_stage_timings(r)
         presents = sr.get("presents", pres.get("presents", 0))
         peak = r["memory"].get("peak_private_bytes")
         mem = f"{peak / 1048576:.1f}" if peak is not None else "—"
+        rendered_timings = " | ".join(
+            str(timing[key]) if timing[key] is not None else "—"
+            for key in ("median_ms", "record_avg_ms", "compute_avg_ms", "submit_avg_ms")
+        )
         lines.append(
             f"| {name} | {r['verdict']} | {r['recorded_frames']} | {presents} | "
-            f"{timing.get('median_ms', res.get('median_ms', '—'))} | "
-            f"{timing.get('record_avg_ms', res.get('record_avg_ms', '—'))} | "
-            f"{timing.get('compute_avg_ms', phase.get('compute_avg_ms', '—'))} | "
-            f"{timing.get('submit_avg_ms', res.get('submit_avg_ms', '—'))} | "
-            f"{mem} | {r['telemetry_snapshots']} |"
+            f"{rendered_timings} | {mem} | {r['telemetry_snapshots']} |"
         )
 
     lines += ["", "## Correctness and diagnostics"]
@@ -222,6 +221,12 @@ def generate_report(run_dir: Path, baseline_dir: Path | None = None) -> dict[str
             lines.append(f"- ERROR: {e}")
         if r["telemetry"]:
             lines.append(f"- Runtime telemetry captured; PID match: {r['telemetry_pid_matches']}.")
+            meta = r["telemetry"].get("telemetry_meta") or {}
+            if isinstance(meta, list):
+                meta = meta[-1]
+            profile_disabled = meta.get("phase_profile_enabled") == 0
+            if profile_disabled:
+                lines.append("- Phase profile instrumentation disabled.")
             for section in (
                 "phase_profile",
                 "compute_subphase",
@@ -239,6 +244,8 @@ def generate_report(run_dir: Path, baseline_dir: Path | None = None) -> dict[str
                 "frame_stats_3d_wait",
                 "vram_snapshot",
             ):
+                if profile_disabled and section in ("phase_profile", "compute_subphase"):
+                    continue
                 if section in r["telemetry"]:
                     sec = r["telemetry"][section]
                     if isinstance(sec, list):
@@ -291,17 +298,11 @@ def summarize_repeats(run_dirs: list[Path], out_dir: Path) -> dict[str, Any]:
         if not rep:
             continue
         warm = (rep.get("runs") or {}).get("xbox-warm") or {}
-        res = (warm.get("checks") or {}).get("RESULT") or {}
-        phase = (warm.get("checks") or {}).get("PHASE") or {}
+        timing = extract_stage_timings(warm)
         rec = {
             "dir": str(d),
             "verdict": warm.get("verdict"),
-            "median_ms": res.get("median_ms"),
-            "p95_ms": res.get("p95_ms"),
-            "record_avg_ms": res.get("record_avg_ms"),
-            "compute_avg_ms": phase.get("compute_avg_ms"),
-            "graphics_avg_ms": phase.get("graphics_avg_ms"),
-            "submit_avg_ms": res.get("submit_avg_ms"),
+            **{key: timing[key] for key in series},
         }
         run_records.append(rec)
         for k in series:

@@ -52,6 +52,32 @@ class TelemetryReportTests(unittest.TestCase):
         self.assertEqual(reports[0]["process_memory"], reports[1]["process_memory"])
         self.assertEqual(reports[1]["segments_3d"]["segments"]["phase:3d_cutscene"]["frames"], 10)
         self.assertEqual(reports[1]["process_memory"]["sampled_peak_3d"]["private_commit_mb"], 8.0)
+        self.assertIn("PROC_MEM : samples=1 | peakPrivate=8.0MiB | peakWS=4.0MiB",
+                      format_console_report(reports[1]))
+
+    def test_size_pairs_and_disabled_phase_profile(self):
+        telemetry = (
+            "[pc_compat][telemetry_meta] phase_profile_enabled=0\n"
+            "[pc_compat][phase_profile_ext] execLists=4(0.00ms)\n"
+            "[pc_compat][phase_profile_exec_detail] handoff=0.00ms\n"
+            "[pc_compat][vram_snapshot] dxgiLocal=505.6/9208.0MB\n"
+            "[pc_compat][a06] texStore(kept=455/164.9MB) pollTrim=540/7643.8MB other=1/2MB\n"
+        )
+        parsed = parse_telemetry_text(telemetry)
+        self.assertEqual(parsed["vram_snapshot"]["dxgiLocal_budget_mb"], 9208.0)
+        self.assertEqual(parsed["a06"]["texStore"], {"kept": {"count": 455, "mb": 164.9}})
+        self.assertEqual(parsed["a06"]["pollTrim"], {"count": 540, "mb": 7643.8})
+        self.assertEqual(parsed["a06"]["other"], "1/2MB")
+        self.assertNotIn("pollTrim_budget_mb", parsed["a06"])
+        with tempfile.TemporaryDirectory() as tmp:
+            vdir = Path(tmp)
+            (vdir / "telemetry.txt").write_text(telemetry, encoding="utf-8")
+            report = analyze_verify_dir(vdir, write_report=False)
+        self.assertEqual(report["phase_profile"], {})
+        self.assertEqual(report["exec_lists_breakdown"], {})
+        rendered = format_console_report(report)
+        self.assertIn("PHASE PROFILE: instrumentation disabled", rendered)
+        self.assertNotIn("EXEC_LISTS SUB-BREAKDOWN", rendered)
 
     def test_device_failure_sidecars_preserve_crash_and_reclassify_timeout(self):
         marker = (

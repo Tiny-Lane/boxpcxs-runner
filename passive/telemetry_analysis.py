@@ -1173,14 +1173,14 @@ def _extract_phase_breakdown(telemetry: Dict[str, Any], frames_3d: int) -> Dict[
     return breakdown
 
 
-def _phase_metric_ms(telemetry: Dict[str, Any], section: str, key: str) -> float:
+def _phase_metric_ms(telemetry: Dict[str, Any], section: str, key: str) -> Optional[float]:
     sec = telemetry.get(section, {})
     val = sec.get(key)
     if isinstance(val, dict):
         return float(val.get("ms", 0.0))
     if isinstance(val, (int, float)):
         return float(val)
-    return 0.0
+    return None
 
 
 def compute_segments_from_timeline(
@@ -1218,15 +1218,7 @@ def compute_segments_from_timeline(
                 "elapsed_s": 0.0,
                 "gb_draws": 0,
                 "interval_dt_samples_ms": [],
-                "phase_delta_ms": {
-                    "tryDispatch": 0.0,
-                    "defFlush": 0.0,
-                    "matExtract": 0.0,
-                    "execLists": 0.0,
-                    "srvWrite": 0.0,
-                    "csmPass": 0.0,
-                    "deferredPass": 0.0,
-                },
+                "phase_delta_ms": {},
             }
         return buckets[name]
 
@@ -1285,13 +1277,14 @@ def compute_segments_from_timeline(
             b["elapsed_s"] += dt_s
             b["gb_draws"] += dgb
             b["interval_dt_samples_ms"].extend([approx_dt_ms] * min(df, 200))
+            if (tel_cur.get("telemetry_meta", {}).get("phase_profile_enabled") == 0
+                    or tel_prev.get("telemetry_meta", {}).get("phase_profile_enabled") == 0):
+                continue
             for pk, sec_name, key_name in phase_keys:
-                delta_ms = max(
-                    0.0,
-                    _phase_metric_ms(tel_cur, sec_name, key_name)
-                    - _phase_metric_ms(tel_prev, sec_name, key_name),
-                )
-                b["phase_delta_ms"][pk] += delta_ms
+                cur_ms = _phase_metric_ms(tel_cur, sec_name, key_name)
+                if cur_ms is not None:
+                    prev_ms = _phase_metric_ms(tel_prev, sec_name, key_name) or 0.0
+                    b["phase_delta_ms"][pk] = b["phase_delta_ms"].get(pk, 0.0) + max(0.0, cur_ms - prev_ms)
             for sub_key in present_exec_subphases:
                 cur_sub = _find_exec_subphase_raw(tel_cur, sub_key)
                 prev_sub = _find_exec_subphase_raw(tel_prev, sub_key)
@@ -1490,12 +1483,15 @@ def analyze_verify_dir(
             "gb_draws_max": fs_3d.get("gb_draws_max", 0),
         }
 
-    phase_breakdown = _extract_phase_breakdown(telemetry, frames_3d)
-    exec_lists_breakdown = _extract_exec_lists_breakdown(
-        telemetry,
-        frames_3d,
-        phase_breakdown.get("execLists", {}),
-    )
+    phase_breakdown = {}
+    exec_lists_breakdown = {}
+    if meta.get("phase_profile_enabled") != 0 and any(
+        telemetry.get(section) for section in (*_EXEC_SUBPHASE_SECTIONS, "compute_subphase")
+    ):
+        phase_breakdown = _extract_phase_breakdown(telemetry, frames_3d)
+        exec_lists_breakdown = _extract_exec_lists_breakdown(
+            telemetry, frames_3d, phase_breakdown.get("execLists", {}),
+        )
     unmatched_breakdown = _extract_unmatched_breakdown(telemetry)
     uma_material_stats = _extract_uma_material_stats(telemetry)
     translated_stats = _extract_translated_stats(telemetry, fallback_text=report_text)
@@ -1725,89 +1721,94 @@ def format_console_report(report: Dict[str, Any]) -> str:
         lines.append("  (Segment split 3d_first_60s / 3d_later_flow requires telemetry_timeline.jsonl)")
 
     lines.append(sub)
-    lines.append("  PHASE PROFILE BREAKDOWN")
-    lines.append(f"  {'Phase':<18} {'Count':>12} {'Total ms':>13} {'ms / 3D Frame':>15}")
-    key_order = [
-        "tryDispatch",
-        "defFlush",
-        "matExtract",
-        "execLists",
-        "srvWrite",
-        "csmPass",
-        "deferredPass",
-        "batchFlush",
-        "sweep",
-        "cbvStage",
-        "flush",
-        "nativeClose",
-        "compute",
-    ]
-    for k in key_order:
-        ev = pp.get(k, {})
-        cnt = ev.get("count")
-        tot = ev.get("total_ms")
-        per = ev.get("ms_per_3d_frame")
-        if k == "compute" and not cnt and not tot:
-            continue
-        lines.append(
-            f"  {k:<18} {_fmt_num(cnt):>12} {_fmt_num(tot):>13} {_fmt_num(per):>15}"
-        )
-    cs_us = pp.get("compute_us_per_dispatch")
-    cs_sub = pp.get("compute_subphase")
-    if isinstance(cs_sub, dict) and cs_sub:
-        sub_parts = [f"{sk}={_fmt_num(sv.get('total_ms'), 'ms')}" for sk, sv in cs_sub.items() if isinstance(sv, dict)]
-        if cs_us is not None:
-            sub_parts.insert(0, f"us/disp={_fmt_num(cs_us)}")
-        lines.append("  CS_SUBPH : " + " | ".join(sub_parts[:5]))
-        if len(sub_parts) > 5:
-            lines.append("             " + " | ".join(sub_parts[5:]))
-
-    if isinstance(exec_bd, dict) and exec_bd.get("available"):
-        avg_ka = exec_bd.get("avgKeepAlivePerExec")
-        ef_cnt = exec_bd.get("execFailedCount")
-        hdr_notes: List[str] = []
-        if avg_ka is not None:
-            hdr_notes.append(f"avgKeepAlivePerExec={_fmt_num(avg_ka, digits=2)}")
-        if ef_cnt is not None:
-            hdr_notes.append(f"execFailed={_fmt_num(ef_cnt)}")
-        ka_note = f" ({', '.join(hdr_notes)})" if hdr_notes else ""
-        lines.append(sub)
-        lines.append(f"  EXEC_LISTS SUB-BREAKDOWN{ka_note}")
-        lines.append(f"  {'Sub-Phase':<24} {'Total ms':>13} {'ms / 3D Frame':>15} {'% of execLists':>16}")
-        exec_total_ms = float(pp.get("execLists", {}).get("total_ms") or 0.0)
-        sub_keys_to_show = list(_EXEC_LISTS_SUBPHASES)
-        if isinstance(exec_bd.get("execFailed"), dict):
-            sub_keys_to_show.append("execFailed")
-        for sub_k in sub_keys_to_show:
-            sev = exec_bd.get(sub_k)
-            if not isinstance(sev, dict):
-                continue
-            stot = sev.get("total_ms")
-            sper = sev.get("ms_per_3d_frame")
-            pct_str = (
-                f"{(float(stot) / exec_total_ms * 100.0):.1f}%"
-                if exec_total_ms > 0.0 and isinstance(stot, (int, float))
-                else "n/a"
-            )
-            lines.append(
-                f"  {sub_k:<24} {_fmt_num(stot):>13} {_fmt_num(sper):>15} {pct_str:>16}"
-            )
-        acct = exec_bd.get("accounted")
-        unacct = exec_bd.get("unaccounted")
-        if isinstance(acct, dict) and exec_total_ms > 0.0:
-            a_pct = f"{float(acct['pct_of_exec_lists']):.1f}%" if acct.get("pct_of_exec_lists") is not None else "n/a"
-            lines.append(
-                f"  {'accounted_sum':<24} {_fmt_num(acct.get('total_ms')):>13} "
-                f"{_fmt_num(acct.get('ms_per_3d_frame')):>15} {a_pct:>16}"
-            )
-        if isinstance(unacct, dict) and unacct.get("total_ms") is not None:
-            u_pct = f"{float(unacct['pct_of_exec_lists']):.1f}%" if unacct.get("pct_of_exec_lists") is not None else "n/a"
-            lines.append(
-                f"  {'unaccounted_gap':<24} {_fmt_num(unacct.get('total_ms')):>13} "
-                f"{_fmt_num(unacct.get('ms_per_3d_frame')):>15} {u_pct:>16}"
-            )
+    if meta.get("phase_profile_enabled") == 0:
+        lines.append("  PHASE PROFILE: instrumentation disabled")
+    elif not pp:
+        lines.append("  PHASE PROFILE: telemetry unavailable")
     else:
-        lines.append("  EXEC_LISTS SUB-BREAKDOWN: n/a (not emitted in this run)")
+        lines.append("  PHASE PROFILE BREAKDOWN")
+        lines.append(f"  {'Phase':<18} {'Count':>12} {'Total ms':>13} {'ms / 3D Frame':>15}")
+        key_order = [
+            "tryDispatch",
+            "defFlush",
+            "matExtract",
+            "execLists",
+            "srvWrite",
+            "csmPass",
+            "deferredPass",
+            "batchFlush",
+            "sweep",
+            "cbvStage",
+            "flush",
+            "nativeClose",
+            "compute",
+        ]
+        for k in key_order:
+            ev = pp.get(k, {})
+            cnt = ev.get("count")
+            tot = ev.get("total_ms")
+            per = ev.get("ms_per_3d_frame")
+            if k == "compute" and not cnt and not tot:
+                continue
+            lines.append(
+                f"  {k:<18} {_fmt_num(cnt):>12} {_fmt_num(tot):>13} {_fmt_num(per):>15}"
+            )
+        cs_us = pp.get("compute_us_per_dispatch")
+        cs_sub = pp.get("compute_subphase")
+        if isinstance(cs_sub, dict) and cs_sub:
+            sub_parts = [f"{sk}={_fmt_num(sv.get('total_ms'), 'ms')}" for sk, sv in cs_sub.items() if isinstance(sv, dict)]
+            if cs_us is not None:
+                sub_parts.insert(0, f"us/disp={_fmt_num(cs_us)}")
+            lines.append("  CS_SUBPH : " + " | ".join(sub_parts[:5]))
+            if len(sub_parts) > 5:
+                lines.append("             " + " | ".join(sub_parts[5:]))
+
+        if isinstance(exec_bd, dict) and exec_bd.get("available"):
+            avg_ka = exec_bd.get("avgKeepAlivePerExec")
+            ef_cnt = exec_bd.get("execFailedCount")
+            hdr_notes: List[str] = []
+            if avg_ka is not None:
+                hdr_notes.append(f"avgKeepAlivePerExec={_fmt_num(avg_ka, digits=2)}")
+            if ef_cnt is not None:
+                hdr_notes.append(f"execFailed={_fmt_num(ef_cnt)}")
+            ka_note = f" ({', '.join(hdr_notes)})" if hdr_notes else ""
+            lines.append(sub)
+            lines.append(f"  EXEC_LISTS SUB-BREAKDOWN{ka_note}")
+            lines.append(f"  {'Sub-Phase':<24} {'Total ms':>13} {'ms / 3D Frame':>15} {'% of execLists':>16}")
+            exec_total_ms = float(pp.get("execLists", {}).get("total_ms") or 0.0)
+            sub_keys_to_show = list(_EXEC_LISTS_SUBPHASES)
+            if isinstance(exec_bd.get("execFailed"), dict):
+                sub_keys_to_show.append("execFailed")
+            for sub_k in sub_keys_to_show:
+                sev = exec_bd.get(sub_k)
+                if not isinstance(sev, dict):
+                    continue
+                stot = sev.get("total_ms")
+                sper = sev.get("ms_per_3d_frame")
+                pct_str = (
+                    f"{(float(stot) / exec_total_ms * 100.0):.1f}%"
+                    if exec_total_ms > 0.0 and isinstance(stot, (int, float))
+                    else "n/a"
+                )
+                lines.append(
+                    f"  {sub_k:<24} {_fmt_num(stot):>13} {_fmt_num(sper):>15} {pct_str:>16}"
+                )
+            acct = exec_bd.get("accounted")
+            unacct = exec_bd.get("unaccounted")
+            if isinstance(acct, dict) and exec_total_ms > 0.0:
+                a_pct = f"{float(acct['pct_of_exec_lists']):.1f}%" if acct.get("pct_of_exec_lists") is not None else "n/a"
+                lines.append(
+                    f"  {'accounted_sum':<24} {_fmt_num(acct.get('total_ms')):>13} "
+                    f"{_fmt_num(acct.get('ms_per_3d_frame')):>15} {a_pct:>16}"
+                )
+            if isinstance(unacct, dict) and unacct.get("total_ms") is not None:
+                u_pct = f"{float(unacct['pct_of_exec_lists']):.1f}%" if unacct.get("pct_of_exec_lists") is not None else "n/a"
+                lines.append(
+                    f"  {'unaccounted_gap':<24} {_fmt_num(unacct.get('total_ms')):>13} "
+                    f"{_fmt_num(unacct.get('ms_per_3d_frame')):>15} {u_pct:>16}"
+                )
+        else:
+            lines.append("  EXEC_LISTS SUB-BREAKDOWN: n/a (not emitted in this run)")
 
     lines.append(sub)
     lines.append(
@@ -2088,11 +2089,12 @@ def format_console_report(report: Dict[str, Any]) -> str:
     )
     if report.get("report_path"):
         lines.append(f"  JSON PATH: {report['report_path']}")
-    if isinstance(proc_mem, dict) and proc_mem.get("samples", 0) > 0:
+    if proc_mem.get("samples_found", 0) > 0:
+        peak = proc_mem.get("sampled_peak", {})
         lines.append(
-            f"  PROC_MEM : samples={_fmt_num(proc_mem.get('samples'))} | "
-            f"peakPrivate={_fmt_num(proc_mem.get('peak_private_mb'), 'MB', 1)} | "
-            f"peakWS={_fmt_num(proc_mem.get('peak_working_set_mb'), 'MB', 1)}"
+            f"  PROC_MEM : samples={_fmt_num(proc_mem.get('samples_found'))} | "
+            f"peakPrivate={_fmt_num(peak.get('private_commit_mb'), 'MiB', 1)} | "
+            f"peakWS={_fmt_num(peak.get('working_set_mb'), 'MiB', 1)}"
         )
     lines.append(sep)
     return "\n".join(lines)

@@ -23,7 +23,10 @@ _COUNT_MB = re.compile(rf"(\d+)\(({_AMOUNT})MB\)", re.IGNORECASE)
 _FENCE_MS = re.compile(rf"(\d+)/(\d+)\(({_AMOUNT})ms\)")
 _MS = re.compile(rf"({_AMOUNT})ms")
 _MB = re.compile(rf"({_AMOUNT})MB", re.IGNORECASE)
-_PAIR_MB = re.compile(rf"({_AMOUNT})(?:MB)?/({_AMOUNT})MB", re.IGNORECASE)
+_COUNT_SLASH_MB = re.compile(rf"(\d+)/({_AMOUNT})MB", re.IGNORECASE)
+_DXGI_BUDGET_PAIR = re.compile(rf"({_AMOUNT})(?:MB)?/({_AMOUNT})MB", re.IGNORECASE)
+_COUNT_SIZE_FIELDS = {"kept", "keptDropped", "pollTrim", "keptTrim", "retDrain"}
+_DXGI_BUDGET_FIELDS = {"dxgiLocal", "dxgiNonLocal", "dxgi_local", "dxgi_nonlocal"}
 
 
 def split_top_level_tokens(body: str) -> list[str]:
@@ -127,7 +130,10 @@ def _add_nested_value(out: dict[str, Any], key: str, val: str) -> None:
         out[key] = {"count": int(match[1]), "mb": float(match[2])}
     elif match := _MS.fullmatch(val):
         out[key + "_ms"] = float(match[1])
-    elif match := _PAIR_MB.fullmatch(val):
+    elif key in _COUNT_SIZE_FIELDS and (match := _COUNT_SLASH_MB.fullmatch(val)):
+        out[key] = {"count": int(match[1]), "mb": float(match[2])}
+    elif key in _DXGI_BUDGET_FIELDS and (match := _DXGI_BUDGET_PAIR.fullmatch(val)):
+        # Preserve on-disk telemetry from the old DXGI budget emitter.
         out[key + "_usage_mb"] = float(match[1])
         out[key + "_budget_mb"] = float(match[2])
     elif match := _MB.fullmatch(val):

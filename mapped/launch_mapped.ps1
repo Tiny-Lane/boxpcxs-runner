@@ -11,7 +11,10 @@ param(
     [int]$TimeoutMs = 0,
     [switch]$Playable,
     [switch]$EnableMouseLook,
-    [switch]$EnableDebug,
+    [Alias('EnableDebug')][switch]$EnableDebugger,
+    [switch]$EnableTrace,
+    [switch]$EnableD3D12Debug,
+    [switch]$EnableWin32DebugHeap,
     [string]$Preset,
     [string]$DiagnosticRunner,
     [string]$ReportPath,
@@ -167,13 +170,12 @@ $iniSettings = if ($CleanupOnly) { @{} } else { Read-MappedSettings $settingsIni
 # Runtime-owned INI values are read directly by the runtime. The runner resolves
 # only launch policy and explicit startup overrides, shared by CLI and GUI.
 if ($Playable) {
-    if (-not $EnableDebug) {
-        if (-not $PSBoundParameters.ContainsKey('NoDebugger')) { $NoDebugger = Get-IniBool 'noDebugger' $true }
-        if (-not $PSBoundParameters.ContainsKey('NoDebugLayer')) { $NoDebugLayer = -not (Get-IniBool 'debugLayer' $false) }
-        if (-not $PSBoundParameters.ContainsKey('NoTrace')) { $NoTrace = -not (Get-IniBool 'traceLog' $false) }
-    }
     if (-not $PSBoundParameters.ContainsKey('NativeHost')) { $NativeHost = Get-IniBool 'nativeHost' $false }
     if (-not $PSBoundParameters.ContainsKey('EnableMouseLook')) { $EnableMouseLook = Get-IniBool 'enableMouseLook' $false }
+}
+if (-not $PSBoundParameters.ContainsKey('NoDebugger')) {
+    $NoDebugger = if ($PSBoundParameters.ContainsKey('EnableDebugger')) { -not $EnableDebugger }
+        else { $Playable -and (Get-IniBool 'noDebugger' $true) }
 }
 
 # Resolve timeout (Playable defaults to 600s; otherwise manifest default or 15s).
@@ -233,6 +235,28 @@ if (-not [string]::IsNullOrWhiteSpace($Preset)) {
             $presetEnv[$prop.Name] = [string]$prop.Value
         }
     }
+}
+
+# The crash debugger, trace stream and D3D12 debug layer are independent.
+# Explicit switches win over the effective environment and Launcher INI.
+function Get-DiagnosticDefault([string]$EnvName, [string]$IniKey) {
+    if ($presetEnv.Contains($EnvName)) { return $presetEnv[$EnvName] -eq '1' }
+    $inherited = [Environment]::GetEnvironmentVariable($EnvName, 'Process')
+    if ($inherited) { return $inherited -eq '1' }
+    if ($Playable -and $null -ne (Get-MappedSetting 'Launcher' $IniKey)) { return Get-IniBool $IniKey $false }
+    foreach ($envBlock in @((Get-OptionalProp $defaultsCfg 'env' $null), (Get-OptionalProp $mappedCfg 'default_env' $null))) {
+        $configured = Get-OptionalProp $envBlock $EnvName $null
+        if ($null -ne $configured) { return [string]$configured -eq '1' }
+    }
+    return $false
+}
+if (-not $PSBoundParameters.ContainsKey('NoTrace')) {
+    $NoTrace = if ($PSBoundParameters.ContainsKey('EnableTrace')) { -not $EnableTrace }
+        else { -not (Get-DiagnosticDefault 'PC_COMPAT_TRACE' 'traceLog') }
+}
+if (-not $PSBoundParameters.ContainsKey('NoDebugLayer')) {
+    $NoDebugLayer = if ($PSBoundParameters.ContainsKey('EnableD3D12Debug')) { -not $EnableD3D12Debug }
+        else { -not (Get-DiagnosticDefault 'PC_COMPAT_D3D12_DEBUG' 'debugLayer') }
 }
 
 if ($LockUpscalerOff -and ($UpscalerMode -ne 'Off' -or $DisableFsrXboxShim)) {
@@ -334,15 +358,14 @@ $report = if ($ReportPath) {
 $effectiveTelemetryFile = $null
 if ($TelemetryPath) {
     $effectiveTelemetryFile = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TelemetryPath)
+} elseif ($presetEnv['PC_COMPAT_TELEMETRY_FILE']) {
+    $effectiveTelemetryFile = $presetEnv['PC_COMPAT_TELEMETRY_FILE']
+} elseif ($env:PC_COMPAT_TELEMETRY_FILE) {
+    $effectiveTelemetryFile = $env:PC_COMPAT_TELEMETRY_FILE
 } elseif ($Playable -and ($NoDebugger -or $NoTrace)) {
     $effectiveTelemetryFile = Join-Path $playSessionsDir ("{0}_{1}_telemetry.txt" -f $sessionPrefix, $timestamp)
 } elseif ($NoDebugger -or $NoTrace) {
-    $existingTel = [Environment]::GetEnvironmentVariable('PC_COMPAT_TELEMETRY_FILE', 'Process')
-    if (-not [string]::IsNullOrEmpty($existingTel)) {
-        $effectiveTelemetryFile = $existingTel
-    } else {
-        $effectiveTelemetryFile = Join-Path (Split-Path -Parent $report) 'telemetry.txt'
-    }
+    $effectiveTelemetryFile = Join-Path (Split-Path -Parent $report) 'telemetry.txt'
 }
 
 $hostExe = if ($dllPath) { Join-Path $dllPath 'boxpcxs-host.exe' }
@@ -456,6 +479,7 @@ if ($DryRun) {
         no_debugger       = $NoDebugger.IsPresent
         no_debug_layer    = $NoDebugLayer.IsPresent
         no_trace          = $NoTrace.IsPresent
+        win32_debug_heap  = $EnableWin32DebugHeap.IsPresent -and -not $NoDebugger
         mouse_look        = $EnableMouseLook.IsPresent
         game_input_script = $GameInputScript
         menu_prewarm      = if ($MenuPrewarm) { $MenuPrewarm } else { Get-MappedSetting 'ShaderPrewarm' 'menuPrewarmMode' }
@@ -543,6 +567,34 @@ function Get-LinkTargetOf($Item) {
     return $null
 }
 
+function Read-ComparisonBlock([IO.FileStream]$Stream, [byte[]]$Buffer, [int]$Bytes) {
+    for ($offset = 0; $offset -lt $Bytes; $offset += $received) {
+        $received = $Stream.Read($Buffer, $offset, $Bytes - $offset)
+        if ($received -eq 0) { throw [IO.EndOfStreamException]::new($Stream.Name) }
+    }
+}
+
+function Test-StagedFileContent([string]$Source, [string]$Destination) {
+    $sourceStream = [IO.File]::OpenRead($Source)
+    try {
+        $destinationStream = [IO.File]::OpenRead($Destination)
+        try {
+            if ($sourceStream.Length -ne $destinationStream.Length) { return $false }
+            $bufferSize = [int][Math]::Min(1MB, $sourceStream.Length)
+            $sourceBuffer = [byte[]]::new($bufferSize)
+            $destinationBuffer = [byte[]]::new($bufferSize)
+            for ($remaining = $sourceStream.Length; $remaining -gt 0; $remaining -= $bytes) {
+                $bytes = [int][Math]::Min($bufferSize, $remaining)
+                Read-ComparisonBlock $sourceStream $sourceBuffer $bytes
+                Read-ComparisonBlock $destinationStream $destinationBuffer $bytes
+                # The untouched suffix on the last block already matched on the previous block.
+                if (-not [Linq.Enumerable]::SequenceEqual($sourceBuffer, $destinationBuffer)) { return $false }
+            }
+            return $true
+        } finally { $destinationStream.Dispose() }
+    } finally { $sourceStream.Dispose() }
+}
+
 $locks = [Collections.Generic.List[IO.FileStream]]::new()
 $savedEnv = [ordered]@{}
 function Set-ScopedEnv([string]$Name, $Value) {
@@ -583,8 +635,7 @@ function Restore-RuntimeShim([string]$Name) {
     }
     $source = Join-Path $gameRoot $Name
     if (Test-Path -LiteralPath $source -PathType Leaf) {
-        if (-not $existing -or $existing.Length -ne (Get-Item -LiteralPath $source).Length -or
-            (Get-FileHash -LiteralPath $destination).Hash -ne (Get-FileHash -LiteralPath $source).Hash) {
+        if (-not $existing -or -not (Test-StagedFileContent $source $destination)) {
             Copy-Item -LiteralPath $source -Destination $destination -Force
         }
     } elseif ($existing) {
@@ -683,8 +734,7 @@ try {
                 throw "Unexpected staging link at $destination."
             }
         } elseif ($existing) {
-            if ($archive -or $existing.PSIsContainer -or $existing.Length -ne $asset.Length -or
-                (Get-FileHash -LiteralPath $destination).Hash -ne (Get-FileHash -LiteralPath $source).Hash) {
+            if ($archive -or $existing.PSIsContainer -or -not (Test-StagedFileContent $source $destination)) {
                 if ($isReplaceableGameDll -and -not $archive -and -not $existing.PSIsContainer) {
                     Copy-Item -LiteralPath $source -Destination $destination -Force
                     continue
@@ -720,9 +770,6 @@ try {
     }
     Write-Host "Mapped $($entries.Count) files under $substRoot, including $linked source archives held open for shared reading."
 
-    Set-ScopedEnv 'PC_COMPAT_TRACE' $(if ($NoTrace) { '0' } else { '1' })
-    Set-ScopedEnv 'PC_COMPAT_D3D12_DEBUG' $(if ($NoDebugLayer) { '0' } else { '1' })
-
     if ($Playable) {
         Set-ScopedEnvIfUnset 'PC_COMPAT_GAMEINPUT_KB' '1'
         if ($EnableMouseLook) { Set-ScopedEnv 'PC_COMPAT_GAMEINPUT_MOUSE' '1' }
@@ -742,6 +789,8 @@ try {
     foreach ($kv in $presetEnv.GetEnumerator()) {
         Set-ScopedEnv $kv.Key $kv.Value
     }
+    Set-ScopedEnv 'PC_COMPAT_TRACE' $(if ($NoTrace) { '0' } else { '1' })
+    Set-ScopedEnv 'PC_COMPAT_D3D12_DEBUG' $(if ($NoDebugLayer) { '0' } else { '1' })
 
     if ($resolvedShaderPack) {
         Set-ScopedEnv 'PC_COMPAT_D3D12_TRANSLATED_SHADER_PACK' $resolvedShaderPack
@@ -835,6 +884,8 @@ try {
     if ($NoDebugger) {
         Write-Host 'Direct no-debugger mode enabled (--no-debugger).'
         $diagArgs += '--no-debugger'
+    } elseif ($EnableWin32DebugHeap) {
+        $diagArgs += '--enable-win32-debug-heap'
     }
     $executionExe = Join-Path $substRoot $targetName
     if ($NativeHost) {

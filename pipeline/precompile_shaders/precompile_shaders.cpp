@@ -1063,12 +1063,11 @@ int wmain(int argc, wchar_t** argv)
         const auto ull = [](uint64_t v) noexcept { return static_cast<unsigned long long>(v); };
         std::printf(
             "Timing:  prep=%llu/%lluus(max %lluus) cacheLoad=%llu/%lluus(max %lluus) "
-            "coldCompile=%llu/%lluus(max %lluus) | intern(rsHit=%llu rsMiss=%llu planHit=%llu planMiss=%llu)\n",
+            "coldCompile=%llu/%lluus(max %lluus) | intern(rsHit=%llu rsMiss=%llu)\n",
             ull(libTel.prepare.count), ull(libTel.prepare.totalUs), ull(libTel.prepare.maxUs),
             ull(libTel.cacheLoad.count), ull(libTel.cacheLoad.totalUs), ull(libTel.cacheLoad.maxUs),
             ull(libTel.coldCompile.count), ull(libTel.coldCompile.totalUs), ull(libTel.coldCompile.maxUs),
-            ull(internTel.rootSigInternHits), ull(internTel.rootSigInternMisses),
-            ull(internTel.computePlanHits), ull(internTel.computePlanMisses));
+            ull(internTel.rootSigInternHits), ull(internTel.rootSigInternMisses));
     }
     if (opts.driverWorker) {
         const auto releaseStart = Clock::now();

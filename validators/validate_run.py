@@ -172,31 +172,37 @@ def validate_stage_outputs(
     }
 
 
-def _extract_perf_metrics(report_data: dict[str, Any], stage: str = "xbox-warm") -> dict[str, float | int | None]:
-    run = (report_data.get("runs") or {}).get(stage) or {}
+def extract_stage_timings(run: dict[str, Any]) -> dict[str, float | int | None]:
     checks = run.get("checks") or {}
     res = checks.get("RESULT") or {}
     phase = checks.get("PHASE") or {}
     structured = run.get("structured_result") or {}
     timing = structured.get("timing") or {}
+    # Structured timing is authoritative. Archived stdout supplies missing fields.
+    return {
+        key: timing[key] if timing.get(key) is not None else stdout.get(key)
+        for stdout, keys in (
+            (res, ("median_ms", "p95_ms", "record_avg_ms", "submit_avg_ms")),
+            (phase, ("compute_avg_ms", "graphics_avg_ms", "gpu_exec_avg_ms")),
+        )
+        for key in keys
+    }
+
+
+def _extract_perf_metrics(report_data: dict[str, Any], stage: str = "xbox-warm") -> dict[str, float | int | None]:
+    run = (report_data.get("runs") or {}).get(stage) or {}
     tel = run.get("telemetry") or {}
-    pp = tel.get("phase_profile") or {}
-    sub = tel.get("compute_subphase") or {}
+    meta = tel.get("telemetry_meta") or {}
+    if isinstance(meta, list):
+        meta = meta[-1]
+    measured = meta.get("phase_profile_enabled") != 0
+    pp = (tel.get("phase_profile") or {}) if measured else {}
+    sub = (tel.get("compute_subphase") or {}) if measured else {}
     uma = tel.get("uma_buffer_refresh") or {}
     mem = run.get("memory") or {}
     peak_priv = mem.get("peak_private_bytes")
-
-    def pick(a: Any, b: Any) -> Any:
-        return a if a is not None else b
-
     return {
-        "median_ms": pick(timing.get("median_ms"), res.get("median_ms")),
-        "p95_ms": pick(timing.get("p95_ms"), res.get("p95_ms")),
-        "record_avg_ms": pick(timing.get("record_avg_ms"), res.get("record_avg_ms")),
-        "submit_avg_ms": pick(timing.get("submit_avg_ms"), res.get("submit_avg_ms")),
-        "compute_avg_ms": pick(timing.get("compute_avg_ms"), phase.get("compute_avg_ms")),
-        "graphics_avg_ms": pick(timing.get("graphics_avg_ms"), phase.get("graphics_avg_ms")),
-        "gpu_exec_avg_ms": pick(timing.get("gpu_exec_avg_ms"), phase.get("gpu_exec_avg_ms")),
+        **extract_stage_timings(run),
         "compute_cpu_ms": pp.get("compute"),
         "udResolve_ms": sub.get("udResolve"),
         "tblUma_ms": sub.get("tblUma"),

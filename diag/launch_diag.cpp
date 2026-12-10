@@ -57,17 +57,20 @@ std::wstring owner(const Modules& modules, Address address) {
     return std::filesystem::path(it->second.path).filename().wstring() + offset;
 }
 
-std::vector<wchar_t> environment(const std::wstring& dllDir) {
+std::vector<wchar_t> environment(const std::wstring& dllDir, bool useDebugger, bool enableWin32DebugHeap) {
     auto original = GetEnvironmentStringsW();
     if (!original) return {};
     std::vector<std::wstring> entries;
     std::wstring path = L"PATH=" + dllDir + L";";
     for (auto entry = original; *entry; entry += wcslen(entry) + 1) {
         if (_wcsnicmp(entry, L"PATH=", 5) == 0) path += entry + 5;
-        else entries.emplace_back(entry);
+        else if (!useDebugger || _wcsnicmp(entry, L"_NO_DEBUG_HEAP=", 15) != 0)
+            entries.emplace_back(entry);
     }
     FreeEnvironmentStringsW(original);
     entries.push_back(path);
+    // Set the child environment before the loader selects the process heap flags.
+    if (useDebugger && !enableWin32DebugHeap) entries.emplace_back(L"_NO_DEBUG_HEAP=1");
     std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
         return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_LESS_THAN;
     });
@@ -222,22 +225,23 @@ void logMemoryRegion(std::wostream& log, HANDLE process, const wchar_t* label, A
     log << L'\n';
 }
 
+template<std::size_t QwordCount>
 void logHexQwords(std::wostream& log, HANDLE process, const Modules& modules,
-                  const wchar_t* label, Address address, std::size_t qwordCount) {
+                  const wchar_t* label, Address address) {
     if (address < 0x10000ull) return;
     log << L"FAULT_DUMP " << label << L" base=0x" << std::hex << address << L":";
-    bool any = false;
-    for (std::size_t i = 0; i < qwordCount; ++i) {
-        std::uint64_t val = 0;
-        if (!read(process, address + i * sizeof(val), val)) {
-            if (!any) {
+    std::array<std::uint64_t, QwordCount> words{};
+    const bool readable = read(process, address, words);
+    for (std::size_t i = 0; i < words.size(); ++i) {
+        auto& val = words[i];
+        if (!readable && !read(process, address + i * sizeof(val), val)) {
+            if (i == 0) {
                 log << L" <unreadable>";
             } else {
                 log << L" +0x" << (i * sizeof(val)) << L"=<unreadable>";
             }
             break;
         }
-        any = true;
         log << L" +0x" << (i * sizeof(val)) << L"=0x" << val;
         const auto mod = owner(modules, val);
         if (mod != L"<unknown>") {
@@ -605,19 +609,24 @@ void exception(std::wostream& log, HANDLE process, DWORD tid,
         << L"\nRSI=0x" << ctx.Rsi << L" RDI=0x" << ctx.Rdi << L" R10=0x" << ctx.R10
         << L" R11=0x" << ctx.R11 << L" R12=0x" << ctx.R12 << L" R13=0x" << ctx.R13
         << L" R14=0x" << ctx.R14 << L" R15=0x" << ctx.R15 << L"\nRIP bytes:";
-    for (Address i = 0; i < 16; ++i) {
-        BYTE value{};
-        if (read(process, ctx.Rip + i, value)) {
+    // Fall back to individual values if the dump straddles a protected page.
+    std::array<BYTE, 16> instruction{};
+    const bool instructionReadable = read(process, ctx.Rip, instruction);
+    for (std::size_t i = 0; i < instruction.size(); ++i) {
+        auto& value = instruction[i];
+        if (instructionReadable || read(process, ctx.Rip + i, value)) {
             wchar_t byte[4]{};
             swprintf_s(byte, L"%02X", static_cast<unsigned>(value));
             log << L' ' << byte;
         } else log << L" ??";
     }
     log << L'\n';
-    for (Address i = 0; i < 8; ++i) {
-        Address value{};
+    std::array<Address, 8> stack{};
+    const bool stackReadable = read(process, ctx.Rsp, stack);
+    for (std::size_t i = 0; i < stack.size(); ++i) {
+        auto& value = stack[i];
         log << L"stack+0x" << i * sizeof(value) << L' ';
-        if (read(process, ctx.Rsp + i * sizeof(value), value))
+        if (stackReadable || read(process, ctx.Rsp + i * sizeof(value), value))
             log << L"0x" << value << L' ' << owner(modules, value);
         else log << L"<unreadable>";
         log << L'\n';
@@ -629,10 +638,10 @@ void exception(std::wostream& log, HANDLE process, DWORD tid,
         logMemoryRegion(log, process, L"RDX", ctx.Rdx);
         logMemoryRegion(log, process, L"RDI", ctx.Rdi);
         if (ctx.R15 >= 0x10000ull) logMemoryRegion(log, process, L"R15", ctx.R15);
-        logHexQwords(log, process, modules, L"RCX[0..0x78]", ctx.Rcx, 16);
-        logHexQwords(log, process, modules, L"RAX[0..0x78]", ctx.Rax, 16);
-        logHexQwords(log, process, modules, L"RDI[0..0x38]", ctx.Rdi, 8);
-        logHexQwords(log, process, modules, L"R15[0..0x38]", ctx.R15, 8);
+        logHexQwords<16>(log, process, modules, L"RCX[0..0x78]", ctx.Rcx);
+        logHexQwords<16>(log, process, modules, L"RAX[0..0x78]", ctx.Rax);
+        logHexQwords<8>(log, process, modules, L"RDI[0..0x38]", ctx.Rdi);
+        logHexQwords<8>(log, process, modules, L"R15[0..0x38]", ctx.R15);
     }
     std::vector<Address> extraAuditAddrs;
     if (fatalAccessFault) {
@@ -649,6 +658,19 @@ constexpr std::array<BYTE, 3> kClzeroOpcode{0x0F, 0x01, 0xFC};
 bool isClzeroAt(HANDLE process, Address fault) {
     std::array<BYTE, kClzeroOpcode.size()> bytes{};
     return read(process, fault, bytes) && bytes == kClzeroOpcode;
+}
+
+bool IsNotificationException(DWORD code) noexcept {
+    switch (code) {
+    case 0x406D1388u: // MSVC thread naming
+    case 0x40080201u: // WinRT RoOriginateError
+    case 0xE06D7363u: // MSVC C++ exception
+    case 0xC0020050u: // RPC_NT_CALL_CANCELLED
+    case RPC_S_CALL_CANCELLED:
+        return true;
+    default:
+        return false;
+    }
 }
 
 bool isCommittedWritableDataPage(const MEMORY_BASIC_INFORMATION& mbi) noexcept {
@@ -941,6 +963,7 @@ bool WaitForDebuggeeExit(const PROCESS_INFORMATION& process, bool exitAcknowledg
 int wmain(int argc, wchar_t** argv) {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     bool noDebugger = false;
+    bool enableWin32DebugHeap = false;
     const wchar_t* hostedOriginal = nullptr;
     const wchar_t* hostedPrepared = nullptr;
     const wchar_t* stopEventName = nullptr;
@@ -949,6 +972,8 @@ int wmain(int argc, wchar_t** argv) {
     for (int i = 1; i < argc; ++i) {
         if (wcscmp(argv[i], L"--no-debugger") == 0) {
             noDebugger = true;
+        } else if (wcscmp(argv[i], L"--enable-win32-debug-heap") == 0) {
+            enableWin32DebugHeap = true;
         } else if (wcscmp(argv[i], L"--hosted-image") == 0) {
             if (hostedOriginal || i + 2 >= argc) return 2;
             hostedOriginal = argv[++i];
@@ -961,7 +986,7 @@ int wmain(int argc, wchar_t** argv) {
         }
     }
     if (positional.size() != 5u) {
-        std::wcerr << L"Usage: launch_diag [--no-debugger] [--hosted-image <original> <prepared>] [--stop-event <name>] <target_exe> <dll_dir> <workdir> <timeout_ms> <log_file>\n";
+        std::wcerr << L"Usage: launch_diag [--no-debugger] [--enable-win32-debug-heap] [--hosted-image <original> <prepared>] [--stop-event <name>] <target_exe> <dll_dir> <workdir> <timeout_ms> <log_file>\n";
         return 2;
     }
     const wchar_t* targetExe = positional[0];
@@ -1010,7 +1035,7 @@ int wmain(int argc, wchar_t** argv) {
     std::error_code error;
     std::filesystem::create_directories(workdir, error);
     if (error) { log << L"workdir creation error=" << error.value() << L'\n'; return finish(L"Workdir setup failed", 2); }
-    auto env = environment(dllDir);
+    auto env = environment(dllDir, !noDebugger, enableWin32DebugHeap);
     if (env.empty()) { log << L"environment error=" << GetLastError() << L'\n'; return finish(L"Environment setup failed", 2); }
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
@@ -1021,6 +1046,8 @@ int wmain(int argc, wchar_t** argv) {
         << L"\nWINDOW_MODE normal\n";
     if (noDebugger) {
         log << L"DEBUGGER_MODE no-debugger\n";
+    } else {
+        log << L"WIN32_DEBUG_HEAP " << (enableWin32DebugHeap ? L"enabled" : L"disabled (_NO_DEBUG_HEAP=1)") << L'\n';
     }
     if (!telemetryFile.empty()) {
         log << L"TELEMETRY_FILE " << telemetryFile << L'\n';
@@ -1170,6 +1197,12 @@ int wmain(int argc, wchar_t** argv) {
         case EXCEPTION_DEBUG_EVENT: {
             const auto& info = event.u.Exception;
             const auto& record = info.ExceptionRecord;
+            // Leave notification and language exceptions to the child. A
+            // second-chance event still takes the full crash reporting path.
+            if (info.dwFirstChance && IsNotificationException(record.ExceptionCode)) {
+                status = DBG_EXCEPTION_NOT_HANDLED;
+                break;
+            }
             const auto fault = reinterpret_cast<Address>(record.ExceptionAddress);
             if (info.dwFirstChance && record.ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION &&
                 isClzeroAt(process.hProcess, fault)) {

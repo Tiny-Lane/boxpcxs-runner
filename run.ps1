@@ -15,8 +15,8 @@ param(
     [switch]$StreamingHook,
     [switch]$DisplayProbe,
     [switch]$Present,
-    [switch]$Trace,
-    [switch]$DebugLayer,
+    [Alias('EnableTrace')][switch]$Trace,
+    [Alias('EnableD3D12Debug')][switch]$DebugLayer,
     [switch]$NoMemoryAudit,
     [ValidateSet('XSS', 'XSX', 'Auto')][string]$ConsoleProfile,
     [ValidateSet('Auto', 'Off', 'FSR')][string]$UpscalerMode,
@@ -34,7 +34,8 @@ param(
     [switch]$NoDebugLayer,
     [switch]$NoTrace,
     [switch]$EnableMouseLook,
-    [switch]$EnableDebug,
+    [Alias('EnableDebug')][switch]$EnableDebugger,
+    [switch]$EnableWin32DebugHeap,
     [switch]$WaitComputePrewarm,
     [switch]$DryRun,
     [ValidateRange(50, 5000)][int]$SampleMs = 0,
@@ -155,7 +156,10 @@ if (($Action -eq 'launch' -or $Action -eq 'play') -and $mappedCfg) {
     if ($PSBoundParameters.ContainsKey('NoDebugLayer')) { $mappedParams.NoDebugLayer = $NoDebugLayer }
     if ($PSBoundParameters.ContainsKey('NoTrace')) { $mappedParams.NoTrace = $NoTrace }
     if ($PSBoundParameters.ContainsKey('EnableMouseLook')) { $mappedParams.EnableMouseLook = $EnableMouseLook }
-    if ($EnableDebug) { $mappedParams.EnableDebug = $true }
+    if ($PSBoundParameters.ContainsKey('EnableDebugger')) { $mappedParams.EnableDebugger = $EnableDebugger }
+    if ($PSBoundParameters.ContainsKey('Trace')) { $mappedParams.EnableTrace = $Trace }
+    if ($PSBoundParameters.ContainsKey('DebugLayer')) { $mappedParams.EnableD3D12Debug = $DebugLayer }
+    if ($EnableWin32DebugHeap) { $mappedParams.EnableWin32DebugHeap = $true }
     if ($ReportPath) { $mappedParams.ReportPath = $ReportPath }
     if ($TelemetryPath) { $mappedParams.TelemetryPath = $TelemetryPath }
     if ($DryRun) { $mappedParams.DryRun = $true }

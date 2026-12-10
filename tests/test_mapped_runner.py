@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 RUNNER_ROOT = Path(__file__).resolve().parent.parent
@@ -130,13 +132,38 @@ class MappedRunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             manifest_path, _, _ = self._create_sample_mapped_workspace(Path(td))
             proc = self._run(
-                manifest_path, "-Action", "test", "-NativeHost", "-Duration", "45", "-DryRun",
+                manifest_path, "-Action", "test", "-NativeHost", "-DebugLayer", "-Duration", "45", "-DryRun",
             )
             self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
             self.assertIn("launch_mapped.ps1", proc.stdout)
             self.assertIn("-NativeHost", proc.stdout)
+            self.assertIn("-EnableD3D12Debug", proc.stdout)
             self.assertIn("-TimeoutMs 45000", proc.stdout)
             self.assertEqual(list((manifest_path.parent / "build").iterdir()), [])
+
+    def test_crash_debugger_trace_and_debug_layer_have_independent_switches(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            manifest_path, _, _ = self._create_sample_mapped_workspace(Path(td))
+            for args, expected in (
+                (("-EnableDebug",), (False, True, True, False)),
+                (("-EnableTrace",), (True, True, False, False)),
+                (("-EnableD3D12Debug",), (True, False, True, False)),
+                (("-EnableDebugger", "-EnableWin32DebugHeap"), (False, True, True, True)),
+            ):
+                with self.subTest(args=args):
+                    proc = self._run(manifest_path, "-Action", "play", "-DryRun", *args)
+                    self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
+                    plan = json.loads(proc.stdout)
+                    self.assertEqual(tuple(plan[key] for key in (
+                        "no_debugger", "no_debug_layer", "no_trace", "win32_debug_heap",
+                    )), expected)
+
+            with patch.dict(os.environ, {"PC_COMPAT_TRACE": "1", "PC_COMPAT_D3D12_DEBUG": "1"}):
+                proc = self._run(manifest_path, "-Action", "play", "-NoTrace", "-DryRun")
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
+            plan = json.loads(proc.stdout)
+            self.assertTrue(plan["no_trace"])
+            self.assertFalse(plan["no_debug_layer"])
 
     def test_play_uses_same_ini_as_direct_mapped_launch(self) -> None:
         with tempfile.TemporaryDirectory() as td:
