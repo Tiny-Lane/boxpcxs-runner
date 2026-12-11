@@ -32,8 +32,24 @@ class WorkerReportTests(unittest.TestCase):
         self.assertEqual(parse_host_results(host_report(), [A, B], 0),
                          parse_results(R, [A, B]))
 
-    def test_standalone_cached_result(self):
+    def test_cached_result(self):
         self.assertEqual(parse_results(f"RESULT {A} cached 0\n", [A]), {A: ("cached", 0)})
+
+    def test_inspect_worker_uses_explicit_adapter_and_accepts_cache_misses(self):
+        body = f"RESULT {A} cached 2.5\nRESULT {B} missing 0\n"
+
+        def fake_run(cmd, cwd, env, capture_output, text, errors, timeout):
+            self.assertEqual(env["PC_COMPAT_D3D12_HOST_PREWARM_MODE"], "inspect")
+            self.assertEqual(env["PC_COMPAT_D3D12_HOST_PREWARM_ADAPTER"], "warp")
+            self.assertNotIn("PC_COMPAT_D3D12_HOST_PREWARM_PSOLIB", env)
+            Path(cmd[3]).with_suffix(".txt.result").write_text(host_report(body), encoding="ascii")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        self.assertFalse(parse_host_results(host_report(body), [A, B], 0, persist_library=True))
+        with mock.patch("warm_processes.subprocess.run", side_effect=fake_run):
+            results = run_host_batch(Path("pack.pcshp"), [A, B], 30, 2, Path("boxpcxs-host.exe"),
+                                     operation="inspect", adapter="warp", quiet=True)
+        self.assertEqual(results, {A: ("cached", 2.5), B: ("missing", 0)})
 
     def test_malformed_duplicate_and_unexpected_records(self):
         for body in (R + f"RESULT {A} warmed 1\n",
@@ -80,12 +96,11 @@ class WorkerReportTests(unittest.TestCase):
         }
         with mock.patch.dict(os.environ, inherited, clear=False), \
                 mock.patch("warm_processes.subprocess.run", side_effect=fake_run):
-            results, cpu = run_host_batch(
+            results = run_host_batch(
                 Path("shaders_rtx4070.pcshp"), [A, B], timeout=30, jobs=2,
                 host_exe=Path("boxpcxs-host.exe"),
             )
         self.assertEqual(results, {A: ("warmed", 2.5), B: ("warmed", 3.0)})
-        self.assertIsNone(cpu)
         self.assertNotIn("PC_COMPAT_D3D12_HOST_PREWARM_PSOLIB", captured["env"])
         self.assertNotIn("PC_COMPAT_D3D12_HOST_PREWARM_GPR_SOURCE_DIR", captured["env"])
         self.assertNotIn("PC_COMPAT_D3D12_HOST_PREWARM_REKEY", captured["env"])
@@ -107,7 +122,7 @@ class WorkerReportTests(unittest.TestCase):
             src_dir.mkdir()
             out_dir.mkdir()
             with mock.patch("warm_processes.subprocess.run", side_effect=fake_run):
-                results, _ = run_host_batch(
+                results = run_host_batch(
                     Path("shaders_wave3.pcshp"), [A, B], timeout=30, jobs=1,
                     host_exe=Path("boxpcxs-host.exe"),
                     graphics_dir=out_dir, gpr_source_dir=src_dir,
@@ -127,7 +142,7 @@ class WorkerReportTests(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
         with mock.patch("warm_processes.subprocess.run", side_effect=fake_run):
-            results, _ = run_host_batch(Path("pack.pcshp"), [A, B], timeout=30, jobs=2,
+            results = run_host_batch(Path("pack.pcshp"), [A, B], timeout=30, jobs=2,
                                         host_exe=Path("boxpcxs-host.exe"), cache_dir=Path("cache"),
                                         persist_library=True)
         self.assertEqual(results, {A: ("cached", 2.5), B: ("warmed", 3)})
@@ -145,7 +160,7 @@ class WorkerReportTests(unittest.TestCase):
                 self.assertTrue(options["persist_library"])
                 for sha in targets:
                     progress(sha, ("cached", 0))
-                return {sha: ("cached", 0) for sha in targets}, None
+                return {sha: ("cached", 0) for sha in targets}
 
             with mock.patch.object(sys, "argv", args), \
                     mock.patch("warm_processes.load_pack_plan", return_value=(17, pack_targets)), \
@@ -218,7 +233,7 @@ class ChainedPersistentPrewarmTests(unittest.TestCase):
                         folder = resolve_graphics_warm_dir(root, 17)
                         folder.mkdir(parents=True)
                         (folder / f"{B}.gpr").write_bytes(b"captured state")
-                    return {sha: ("cached", 0) for sha in hashes}, None
+                    return {sha: ("cached", 0) for sha in hashes}
 
                 with mock.patch.object(sys, "argv", args), \
                         mock.patch.dict(os.environ, {}, clear=True), \
@@ -243,8 +258,8 @@ class ChainedPersistentPrewarmTests(unittest.TestCase):
                 def run_batch(*_params, **_opts):
                     if changed:
                         pack.write_bytes(b"replacement")
-                        return {A: ("cached", 0)}, None
-                    return {}, None
+                        return {A: ("cached", 0)}
+                    return {}
 
                 with mock.patch.object(sys, "argv", args), \
                         mock.patch("warm_processes.load_pack_plan", return_value=(17, {A: (42, False)})), \

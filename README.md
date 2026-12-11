@@ -14,7 +14,7 @@ Use `run.ps1 -PhaseProfile` or `passive/playtest.py --phase-profile` for a separ
 - `diag/build.ps1` incrementally builds `diag/build/launch_diag.exe` and its PDB using Ninja and the selected BoxPCXS headers. `-Clean` rebuilds the diagnostic outputs and `-BoxPcXsRoot` selects a checkout outside the standard sibling layout.
 - `passive/playtest.py` -- automated playtest orchestrator with Win32 window discovery, PrintWindow capture, process-memory sampling, scheduled live input, and `--manifest` / `--analyze-only` support.
 - `passive/telemetry_analysis.py` -- parses BoxPCXS telemetry timelines and produces structured reports (exec-list subphases, VRAM peak/steady, descriptor pool, UMA/material stats, indirect clamp batching, FSR Xbox counters, phase profile).
-- `pipeline/precompile_shaders/Precompile-Shaders.ps1` runs Compute and captured Graphics prewarm through the deployed BoxPCXS host when a pack is selected. Normal runs persist the PSO library with one writer. `-NativeHost` and `-Graphics` support isolated driver-cache workers. The standalone tool still handles explicit adapter selection, force rebuild and cache inspection.
+- `pipeline/precompile_shaders/Precompile-Shaders.ps1` runs Compute and captured Graphics prewarm through the deployed BoxPCXS host. Normal runs persist the PSO library with one writer. `-NativeHost` and `-Graphics` support isolated driver-cache workers. `-Adapter` and `-Warp` select the worker's D3D12 adapter, `-Inspect` reads cache hits without compiling, and `-Force` or `-ForceSave` publishes only after all requested PSOs and library stores succeed.
 - `runner/`, `collectors/`, `validators/`, `reports/`, `schemas/` -- process isolation, manifest `env_map` binding, structured result & BMP pixel validation, Markdown/JSON reporting, and baseline comparison.
 
 ## Manifest Contract (`schemas/manifest.v1.json`)
@@ -50,9 +50,9 @@ Mapped titles can collect frame telemetry during ordinary play. Set
 python -m unittest discover -s tests -v
 python -m unittest discover -s pipeline/precompile_shaders -p "test_*.py" -v
 
-# Build the diagnostic launcher and optional standalone PSO tool
+# Build the diagnostic launcher and the runtime used for prewarm
 pwsh -NoProfile -File diag/build.ps1
-pwsh -NoProfile -File pipeline/precompile_shaders/build.ps1
+pwsh -NoProfile -File pipeline/precompile_shaders/Precompile-Shaders.ps1 -BuildOnly
 
 # Run an active demo benchmark / validation suite
 pwsh -NoProfile -File run.ps1 -Manifest ../xbox-voxel-demo-runner/runner-manifest.json -Mode uma-heavy-stress -Profile Performance
