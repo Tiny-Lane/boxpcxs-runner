@@ -993,6 +993,9 @@ int wmain(int argc, wchar_t** argv) {
             if (hostedOriginal || i + 2 >= argc) return 2;
             hostedOriginal = argv[++i];
             hostedPrepared = argv[++i];
+        } else if (wcscmp(argv[i], L"--hosted-exe") == 0) {
+            if (hostedOriginal || i + 1 >= argc) return 2;
+            hostedOriginal = argv[++i];
         } else if (wcscmp(argv[i], L"--stop-event") == 0) {
             if (stopEventName || i + 1 >= argc) return 2;
             stopEventName = argv[++i];
@@ -1001,7 +1004,7 @@ int wmain(int argc, wchar_t** argv) {
         }
     }
     if (positional.size() != 5u) {
-        std::wcerr << L"Usage: launch_diag [--no-debugger] [--enable-win32-debug-heap] [--hosted-image <original> <prepared>] [--stop-event <name>] <target_exe> <dll_dir> <workdir> <timeout_ms (0 for none)> <log_file>\n";
+        std::wcerr << L"Usage: launch_diag [--no-debugger] [--enable-win32-debug-heap] [--hosted-exe <original> | --hosted-image <original> <prepared>] [--stop-event <name>] <target_exe> <dll_dir> <workdir> <timeout_ms (0 for none)> <log_file>\n";
         return 2;
     }
     const wchar_t* targetExe = positional[0];
@@ -1068,8 +1071,7 @@ int wmain(int argc, wchar_t** argv) {
         log << L"TELEMETRY_FILE " << telemetryFile << L'\n';
     }
     const DWORD creationFlags = (noDebugger ? 0u : DEBUG_ONLY_THIS_PROCESS) | CREATE_UNICODE_ENVIRONMENT;
-    // Monitor the execution host directly, not a supervising parent. The
-    // caller owns the prepared file until this monitored process exits.
+    // Monitor the execution host directly in both image preparation modes.
     std::wstring command;
     if (hostedOriginal) {
         auto quotePath = [](std::wstring value) {
@@ -1077,9 +1079,14 @@ int wmain(int argc, wchar_t** argv) {
             const auto trailing = last == std::wstring::npos ? value.size() : value.size() - last - 1;
             return L"\"" + value + std::wstring(trailing, L'\\') + L"\"";
         };
-        command = quotePath(targetExe) + L" run-prepared-exe " +
-            quotePath(hostedOriginal) + L" " + quotePath(hostedPrepared);
-        log << L"HOSTED_TITLE " << hostedOriginal << L"\nPREPARED_IMAGE " << hostedPrepared << L'\n';
+        command = quotePath(targetExe) + L" run-prepared-exe ";
+        if (hostedPrepared) {
+            command += quotePath(hostedOriginal) + L" " + quotePath(hostedPrepared);
+            log << L"PREPARED_IMAGE " << hostedPrepared << L'\n';
+        } else {
+            command += L"--reuse " + quotePath(hostedOriginal);
+        }
+        log << L"HOSTED_TITLE " << hostedOriginal << L'\n';
     }
     if (stop.Pending()) return finish(L"Stopped before title launch", 130);
     if (!CreateProcessW(targetExe, command.empty() ? nullptr : command.data(), nullptr, nullptr, FALSE,

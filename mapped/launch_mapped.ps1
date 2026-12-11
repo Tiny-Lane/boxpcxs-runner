@@ -612,7 +612,6 @@ function Set-ScopedEnvIfUnset([string]$Name, [string]$Value) {
     }
 }
 
-$preparedImage = $null
 $mapped = $false
 $fsrXboxGameDlls = @(
     'amd_fidelityfx_loader_xbox.dll',
@@ -724,6 +723,14 @@ try {
         New-PlainDirectory (Split-Path -Parent $destination)
         $existing = Get-Item -LiteralPath $destination -Force -ErrorAction SilentlyContinue
         $archive = $asset.Extension -in $archiveExts
+        # The host preserves the staged title path for identity and imports.
+        # Hold the original bytes read-only through launch, like an archive.
+        $isTitle = $entry -ieq $targetName
+        $nativeTitle = $NativeHost -and $isTitle
+        $sourceLink = $archive -or $nativeTitle
+        if ($sourceLink) {
+            $locks.Add([IO.File]::Open($source, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read))
+        }
         $isReplaceableGameDll = ($entry -in $fsrXboxGameDlls) -or ($entry -ieq 'XboxBvhBuilder.dll')
         if ($existing -and ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             $linkTarget = Get-LinkTargetOf $existing
@@ -732,8 +739,20 @@ try {
                 Copy-Item -LiteralPath $source -Destination $destination -Force
                 continue
             }
-            if (-not $archive -or $existing.LinkType -ne 'SymbolicLink' -or $linkTarget -ne $source) {
+            if ((-not $sourceLink -and -not $isTitle) -or $existing.LinkType -ne 'SymbolicLink' -or $linkTarget -ne $source) {
                 throw "Unexpected staging link at $destination."
+            }
+            if ($isTitle -and -not $sourceLink) {
+                # Direct OS launches keep a private staged EXE, including when
+                # the previous run used the hosted mode in the same directory.
+                $temporaryCopy = Join-Path (Split-Path -Parent $destination) ('bpx-' + [Guid]::NewGuid().ToString('N') + '.tmp')
+                try {
+                    Copy-Item -LiteralPath $source -Destination $temporaryCopy
+                    [IO.File]::Move($temporaryCopy, $destination, $true)
+                } finally {
+                    [IO.File]::Delete($temporaryCopy)
+                }
+                continue
             }
         } elseif ($existing) {
             if ($archive -or $existing.PSIsContainer -or -not (Test-StagedFileContent $source $destination)) {
@@ -743,16 +762,26 @@ try {
                 }
                 throw "Unexpected staging file at $destination."
             }
-            continue
+            if (-not $nativeTitle) { continue }
+            # Upgrade the previous regular copy after validating its bytes.
+            # Publish a sibling link atomically; a failure keeps the old copy.
+            $temporaryLink = Join-Path (Split-Path -Parent $destination) ('bpx-' + [Guid]::NewGuid().ToString('N') + '.tmp')
+            try {
+                New-Item -ItemType SymbolicLink -Path $temporaryLink -Target $source | Out-Null
+                [IO.File]::Move($temporaryLink, $destination, $true)
+            } finally {
+                [IO.File]::Delete($temporaryLink)
+            }
         } elseif (-not $archive) {
-            Copy-Item -LiteralPath $source -Destination $destination
-            continue
+            if (-not $nativeTitle) {
+                Copy-Item -LiteralPath $source -Destination $destination
+                continue
+            }
         }
-        $locks.Add([IO.File]::Open($source, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read))
         if (-not $existing) {
             New-Item -ItemType SymbolicLink -Path $destination -Target $source | Out-Null
         }
-        ++$linked
+        if ($archive) { ++$linked }
     }
 
     foreach ($name in $runtimeShims) {
@@ -892,11 +921,7 @@ try {
     }
     $executionExe = Join-Path $substRoot $targetName
     if ($NativeHost) {
-        $candidate = Join-Path $substRoot ('bpx-' + [Guid]::NewGuid().ToString('N') + '.tmp')
-        $preparedImage = Join-Path $stage ([IO.Path]::GetFileName($candidate))
-        & $hostExe prepare-exe $executionExe $candidate
-        if ($LASTEXITCODE -ne 0) { throw 'Native host image preparation failed.' }
-        $diagArgs += @('--hosted-image', $executionExe, $preparedImage)
+        $diagArgs += @('--hosted-exe', $executionExe)
         $executionExe = $hostExe
         Write-Host "Native execution host: $executionExe"
     }
@@ -910,21 +935,8 @@ try {
 } finally {
     try {
         if ($mapped) {
-            try {
-                if ($preparedImage) {
-                    $preparedItem = Get-Item -LiteralPath $preparedImage -Force -ErrorAction SilentlyContinue
-                    if ($preparedItem -and -not $preparedItem.PSIsContainer -and -not ($preparedItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                        try {
-                            Remove-Item -LiteralPath $preparedImage -Force -ErrorAction Stop
-                        } catch {
-                            Write-Warning ("Unable to remove native-host derivative image '{0}' (may still be locked; will be swept on next startup): {1}" -f $preparedImage, $_.Exception.Message)
-                        }
-                    }
-                }
-            } finally {
-                & subst.exe $substDrive /D
-                if ($LASTEXITCODE -ne 0) { throw "Unable to remove the temporary $substDrive mapping." }
-            }
+            & subst.exe $substDrive /D
+            if ($LASTEXITCODE -ne 0) { throw "Unable to remove the temporary $substDrive mapping." }
         }
     } finally {
         $stageCleanupError = $null
